@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.5 (local preview)
+
+- Read bounded tails from the Build and Test output panes with `get_output_window`.
+- Start a native VS build or run `dotnet test --no-restore` after per-run approval
+  in VS. Poll or cancel by job ID. Build failures include available diagnostics.
+  Test reports aggregate TRX counts, failure messages and stack traces.
+- Added `get_document_symbols`, `open_file` and `navigate_to` for loaded C# and
+  Visual Basic source documents. Explicit VS sessions ask DSH before changing focus.
+- Declared read/action hints in the MCP catalog. The SDK smoke test skips actions.
+
 ## 0.2.4 (local preview)
 
 - Added two read-only Roslyn tools for the current C# and Visual Basic workspace.

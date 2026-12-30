@@ -19,8 +19,9 @@ namespace DeepSeekHarness.VS
 
         private static readonly string[] SymbolFields = { "name" };
         private static readonly string[] ReferenceFields = { "file", "line", "column" };
+        private static readonly string[] DocumentFields = { "file" };
 
-        public static string Schema(bool references)
+        public static string Schema(bool references, bool fileOnly = false)
         {
             var project = new
             {
@@ -34,10 +35,13 @@ namespace DeepSeekHarness.VS
             {
                 properties["file"] = new { type = "string", minLength = 1,
                     description = "Absolute or solution-relative path to a document in the open workspace." };
-                properties["line"] = new { type = "integer", minimum = 1, maximum = int.MaxValue,
-                    description = "1-based line containing the symbol." };
-                properties["column"] = new { type = "integer", minimum = 1, maximum = int.MaxValue,
-                    description = "1-based UTF-16 column within the symbol." };
+                if (!fileOnly)
+                {
+                    properties["line"] = new { type = "integer", minimum = 1, maximum = int.MaxValue,
+                        description = "1-based source line." };
+                    properties["column"] = new { type = "integer", minimum = 1, maximum = int.MaxValue,
+                        description = "1-based UTF-16 column." };
+                }
             }
             else
             {
@@ -47,14 +51,14 @@ namespace DeepSeekHarness.VS
             properties["project"] = project;
             return new JavaScriptSerializer().Serialize(new
             {
-                type = "object", properties, required = references ? ReferenceFields : SymbolFields,
+                type = "object", properties, required = fileOnly ? DocumentFields : references ? ReferenceFields : SymbolFields,
                 additionalProperties = false
             });
         }
 
-        public static SearchQuery Parse(bool references, IReadOnlyDictionary<string, string> args)
+        public static SearchQuery Parse(bool references, IReadOnlyDictionary<string, string> args, bool fileOnly = false)
         {
-            var required = references ? ReferenceFields : SymbolFields;
+            var required = fileOnly ? DocumentFields : references ? ReferenceFields : SymbolFields;
             if (args == null) throw new ArgumentException("Required arguments are " + string.Join(", ", required) + ".");
             foreach (var key in args.Keys)
                 if (key != "project" && !required.Contains(key))
@@ -78,8 +82,11 @@ namespace DeepSeekHarness.VS
             if (references)
             {
                 query.File = Text("file");
-                query.Line = Position("line");
-                query.Column = Position("column");
+                if (!fileOnly)
+                {
+                    query.Line = Position("line");
+                    query.Column = Position("column");
+                }
             }
             else
             {

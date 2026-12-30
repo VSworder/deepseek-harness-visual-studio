@@ -91,7 +91,7 @@ EndGlobal
 `);
 }
 
-async function check(lockPath) {
+async function check(lockPath, navigate) {
   const lock = JSON.parse(readFileSync(lockPath, 'utf8'));
   assert(Number.isInteger(lock.port) && lock.port > 0 && lock.port <= 65535);
   const root = lock.workspaceFolders[0];
@@ -118,7 +118,7 @@ async function check(lockPath) {
     assert(!result.isError, name + ': ' + value);
     const data = JSON.parse(value);
     assert.equal(data.solution, solution);
-    assert.equal(data.truncated, false);
+    if (!['open_file', 'navigate_to'].includes(name)) assert.equal(data.truncated, false);
     return data;
   }
   const symbols = async (name, project) => (await call('find_symbols', { name, project })).symbols;
@@ -153,10 +153,32 @@ async function check(lockPath) {
   await call('find_references', { file: 'Example.cs', line: '3', column: 20 }, /integer/i);
   await call('find_symbols', { name: null }, /string/i);
   await call('find_symbols', { name: { name: 'Add' } }, /string/i);
+  const outline = async (file, project) => (await call('get_document_symbols', { file, project })).symbols;
+  const members = await outline('Example.cs');
+  assert.deepEqual(members.map(row => row.name), ['Counter', 'Add', 'Add', 'Read']);
+  assert.equal(members[1].column, integer.column);
+  assert.deepEqual((await outline('Consumer.vb')).map(row => row.name), ['Reader', 'Twice', 'Run']);
+  assert.deepEqual((await outline('Shared.cs', 'Probe')).map(row => row.name), ['SharedMarker', 'OnlyHere']);
+  await call('get_document_symbols', { file: 'Shared.cs' }, /multiple|ambiguous/i);
+  await call('get_document_symbols', { file: 'Probe.sln' }, /document/i);
+  if (navigate) {
+    const opened = await call('open_file', { file: 'Consumer.vb' });
+    assert.equal(basename(opened.file), 'Consumer.vb');
+    await call('open_file', { file: 'Probe.sln' }, /document/i);
+    await call('open_file', { file: 'Shared.cs' }, /multiple|ambiguous/i);
+    await call('navigate_to', { file: 'Consumer.cs', line: 999, column: 1 }, /line/i);
+    await call('navigate_to', { file: 'Example.cs', line: 3, column: 2000 }, /column/i);
+    const use = callers.find(row => row.project === 'Consumer');
+    const at = await call('navigate_to', { file: use.file, line: use.line, column: use.column });
+    assert.equal(at.file, use.file);
+    assert.equal(at.line, use.line);
+    assert.equal(at.column, use.column);
+    console.log('Navigation reached Consumer.cs at ' + at.line + ',' + at.column);
+  }
   console.log(`PASS: ${id} MCP calls on the live C# and VB solution`);
 }
 
 const [, , mode, path] = process.argv;
 if (mode === '--create' && path) create(resolve(path));
-else if (mode === '--check' && path) await check(resolve(path));
-else throw new Error('Use --create <empty directory> or --check <bridge lock path>');
+else if (mode === '--check' && path) await check(resolve(path), process.argv[4] === '--navigate');
+else throw new Error('Use --create <empty directory> or --check <bridge lock path> [--navigate]');

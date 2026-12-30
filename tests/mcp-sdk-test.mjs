@@ -41,6 +41,11 @@ try {
   if (!names.length) throw new Error('No tools registered');
   console.log(`OK   tools/list  ${names.length} tool(s): ${names.join(', ')}`);
   for (const tool of listed.tools) {
+    // Discover actions but never execute one as part of a transport probe.
+    if (tool.annotations?.readOnlyHint !== true) {
+      console.log('SKIP action or unclassified tool ' + tool.name);
+      continue;
+    }
     // Semantic calls need symbols from a known solution. The live fixture
     // exercises them with concrete arguments and expected source positions.
     if (tool.inputSchema?.required?.length) {

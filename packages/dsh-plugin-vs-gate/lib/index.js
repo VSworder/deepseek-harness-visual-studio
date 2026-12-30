@@ -180,6 +180,11 @@ const SHELL_TOOLS = new Set(['bash', 'pwsh', 'shell', 'powershell', 'cmd']);
 function extraReview(ctx, exec, cwd, seenTools) {
 	if (!explicitBridge()) return;
 	const tool = exec.name;
+	// Builds and tests have their own per-run prompt inside VS. Let DSH
+	// ask before a navigation action moves the user's editor focus.
+	if (tool === 'mcp__vs__open_file' || tool === 'mcp__vs__navigate_to') {
+		return { kind: 'ask', reason: 'Open a source file or move the caret in Visual Studio?' };
+	}
 	if (SHELL_TOOLS.has(tool)) {
 		const args = exec.arguments;
 		if (typeof args?.command !== 'string') return;

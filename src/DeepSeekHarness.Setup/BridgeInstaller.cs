@@ -120,7 +120,7 @@ namespace DeepSeekHarness.Setup
         {
             return "{\n" +
                    "  \"name\": \"@deepseek-harness-vs/dsh-plugin-vs-gate\",\n" +
-                   "  \"version\": \"0.2.4\",\n" +
+                   "  \"version\": \"0.2.5\",\n" +
                    "  \"private\": true,\n" +
                    "  \"type\": \"module\",\n" +
                    "  \"main\": \"index.js\",\n" +

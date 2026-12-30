@@ -68,7 +68,13 @@ namespace DeepSeekHarness.Bridge
 
                 // A message without an id is a notification: answer with no content.
                 isNotification = !JsonRpc.HasMember(body, "id");
-                if (!isNotification) id = JsonRpc.ReadRawMember(body, "id");
+                if (!isNotification)
+                {
+                    id = JsonRpc.ReadRawMember(body, "id");
+                    if (id[0] != '"' && !long.TryParse(id, System.Globalization.NumberStyles.AllowLeadingSign,
+                        System.Globalization.CultureInfo.InvariantCulture, out _))
+                        return Error(null, -32600, "id must be a string or integer");
+                }
 
                 switch (method)
                 {
@@ -95,6 +101,7 @@ namespace DeepSeekHarness.Bridge
                         return Ok(id, ToolsListResult());
 
                     case "tools/call":
+                        if (isNotification) return Accepted();
                         return Ok(id, ToolsCallResult(JsonRpc.ReadRawMember(body, "params")));
 
                     default:
@@ -124,8 +131,11 @@ namespace DeepSeekHarness.Bridge
             for (var i = 0; i < tools.Length; i++)
             {
                 if (i > 0) json.Append(',');
+                bool action = tools[i] is IIdeAction;
                 json.Append("{\"name\":").Append(JsonRpc.Quote(tools[i].Name))
                     .Append(",\"description\":").Append(JsonRpc.Quote(tools[i].Description))
+                    .Append(",\"annotations\":{\"readOnlyHint\":").Append(action ? "false" : "true").Append('}')
+                    .Append(",\"_meta\":{\"deepseek-harness-vs/kind\":").Append(action ? "\"action\"}" : "\"read\"}")
                     .Append(",\"inputSchema\":").Append(tools[i].InputSchemaJson)
                     .Append('}');
             }

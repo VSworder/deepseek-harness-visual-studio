@@ -158,6 +158,13 @@ internal static class SearchReportsTests
         {
             CheckSchema(false);
             CheckSchema(true);
+            var fileSchema = Parse(SearchQuery.Schema(true, fileOnly: true));
+            Check(((object[])fileSchema["required"]).SequenceEqual(new[] { "file" }), "document requires file");
+            Check(((Json)fileSchema["properties"]).Count == 2, "file and project only");
+            var docQuery = SearchQuery.Parse(true, new Args { ["file"] = "App/Main.cs", ["project"] = "App" }, true);
+            Check(docQuery.ResolveFile(Solution) == Document && docQuery.Project == "App", "document relative path");
+            Reject(() => SearchQuery.Parse(true, Location(), true), "line");
+            Reject(() => SearchQuery.Parse(true, new Args(), true), "file");
             CheckQueries();
             CheckReports(false);
             CheckReports(true);

@@ -2,15 +2,15 @@
 <PackageManifest Version="2.0.0" xmlns="http://schemas.microsoft.com/developer/vsx-schema/2011"
                 xmlns:d="http://schemas.microsoft.com/developer/vsx-schema-design/2011">
   <Metadata>
-    <Identity Id="DeepSeekHarness.VisualStudio" Version="0.2.4" Language="en-US" Publisher="VSworder" />
+    <Identity Id="DeepSeekHarness.VisualStudio" Version="0.2.5" Language="en-US" Publisher="VSworder" />
     <DisplayName>DeepSeek Harness for Visual Studio</DisplayName>
     <!-- The schema caps this element at 1000 characters after entity decoding, and the cap
          is on the parsed value, not on the XML. Keep it tight. -->
     <Description xml:space="preserve">Community-built and unofficial: not affiliated with DeepSeek. Review DeepSeek Harness file edits in Visual Studio's native diff window before they touch disk.
 
-Start DSH Web from the Tools menu or connect your own DSH session. Seven read-only tools provide C# and Visual Basic declarations and references, solution details, diagnostics, open files, selections and workspace state. Reject a change with feedback for the agent. Shell writes are not shown as diffs.
+Start DSH Web from the Tools menu or connect your own DSH session. Query code, diagnostics and output. Build the active solution or run dotnet test after a separate Visual Studio confirmation each time. Reject a change with feedback for the agent. Shell writes are not shown as diffs.
 
-Requires a local DeepSeek Harness installation. The optional TUI launcher is separate. The extension leaves your DSH profile and repository unchanged.
+Requires a local DeepSeek Harness installation. The optional TUI launcher is separate. The extension leaves your DSH profile unchanged.
 
 Uninstalling removes every capability, because without Visual Studio there is no bridge and no diff window. What remains is a folder under %LOCALAPPDATA%. Tools &gt; DeepSeek Harness &gt; Clean up installed files removes it, and is optional.</Description>
     <MoreInfo>https://github.com/VSworder/deepseek-harness-visual-studio</MoreInfo>

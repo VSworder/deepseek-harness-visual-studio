@@ -1,6 +1,6 @@
 # Testing the extension
 
-Use this checklist for the **0.2.4 local preview**. Record the exact VS and DSH versions,
+Use this checklist for the **0.2.5 local preview**. Record the exact VS and DSH versions,
 VSIX hash, launch mode and outcome for each host. Leave untested cases marked *pending*.
 A successful build or a test against a simulated bridge cannot establish IDE compatibility.
 
@@ -112,7 +112,7 @@ below and keep live coverage marked pending. See the [protocol](protocol.md).
 
 ---
 
-## 5. Exercise the seven read-only tools
+## 5. Exercise the IDE queries and navigation
 
 Have DSH call each tool explicitly and compare the result with the IDE. Check **Status…**
 for increased counts and **Open log** for call timings and errors.
@@ -126,6 +126,10 @@ for increased counts and **Open log** for call timings and errors.
 | `mcp__vs__get_errors` | Introduce a temporary error, compare visible filtered rows with the Error List, then pass `{"file":"App/Program.cs"}` using a real solution-relative path. Verify exact filtering, code, severity, message and 1-based positions |
 | `mcp__vs__find_symbols` | Compare the declaration locations and signatures of overloads and partial types with the editor |
 | `mcp__vs__find_references` | Compare uses of a specific overload with VS **Find All References**. Exclude declaration rows from the comparison |
+| `mcp__vs__get_document_symbols` | Compare the ordered C# and VB type and member declarations with the open editor. Try a linked file with and without `project` |
+| `mcp__vs__get_output_window` | Check both `build` and `test` before and after a run. With `maxChars` set to 60, compare the suffix, truncation flag and active editor. An uninitialized pane can report `missing`, `empty` or `unavailable` with a warning |
+| `mcp__vs__open_file` | Open an existing source document. Reject a solution file or a path outside the loaded source documents |
+| `mcp__vs__navigate_to` | Use a search hit. Check the caret, then try a position outside the text and expect an error |
 
 An empty Error List does not establish build success. Verify the tool itself starts no
 build. Repeat with two VS instances and different solutions. Each menu-launched session
@@ -201,46 +205,54 @@ log. Keep its contents private.
 node tests/search-vs.test.mjs --check "<full path to the test instance's .lock file>"
 ```
 
-The test sends 20 read-only MCP calls. It checks partial classes, overloaded methods,
+The test sends 25 read-only MCP calls. It checks partial classes, overloaded methods,
 linked files, C# and Visual Basic callers, and invalid requests. Run it before editing
 the generated files, as the assertions depend on the original line numbers.
+Add `--navigate` after the lock path to include six editor calls. This intentionally
+moves focus in the test instance. Confirm **Consumer.cs** is active at line 3, column 56
+after the emoji. Neither call should save anything. Direct calls test the VS endpoint.
+Repeat navigation in a menu-launched DSH session to check the DSH approval step.
+
+## Check build and test jobs
+
+Use disposable projects only. These operations run project code under your account.
+Verify that `tools/list` marks ten queries read-only and the two editor actions,
+two start commands and cancellation as actions.
+
+1. In the generated **Probe.sln**, start `build_solution` with `{}`. Poll `get_job`
+   with the returned `jobId`. Check the solution and configuration in the prompt.
+   Try a second start and expect a busy error. Reject the first one. Expect `rejected`
+   and no build. Leave another prompt open with `{"timeoutSeconds":2}` and verify
+   `timed_out`. Repeat with `cancel_job` and verify `cancelled`.
+2. Change `value + 1` to `MissingSymbol + 1` on line 3 of **Example.cs** without
+   saving. A build request must fail without saving. Save the example, start a build
+   and choose **Allow once**. Expect `failed`, project `Probe` and a diagnostic for
+   `Example.cs`, line 3, column 38, `CS0103`. The Error List may lag. Check the
+   Build output too. Restore the line, save, approve a new build and verify success.
+3. For a slow build use `cancel_job` and keep polling until terminal. VS may take
+   time to acknowledge cancellation. Inspect `cancellationSent`, `cancelled`,
+   `mayStillBeRunning` and warnings. Calling cancel again after completion must
+   leave an unrelated manual build alone.
+4. With .NET SDK 9 and the VS offline NuGet packages installed, run
+   `.\tests\test-fixture.ps1 -Destination .\artifacts\test-demo` from the repository.
+   Open the generated **Example.sln** in a fresh test instance. Save any VS solution
+   upgrades yourself. Approve `run_tests`. Expect `failed`, two reports, three cases,
+   one pass, one skipped, and one failure in `SecondCases.Addition` with a stack trace.
+   Check that a second invocation asks again. Run Test Explorer separately to check
+   the native test output. The CLI output belongs to the job.
+5. Generate a new directory with `-Passing` for a passing run, or `-Passing -Slow`
+   for a 90-second case. While running, use the editor and poll `get_solution_info`.
+   Test cancellation and timeout separately. Check the test host exits and inspect
+   the job for cleanup warnings. A no-tests solution must never return success.
 
 ## What the automated suites cover
 
-Run from the repository root in Windows PowerShell with Node.js and the Visual Studio
-Roslyn compiler. The launcher test runs local command stubs. The report tests use
-synthetic project, diagnostic and search data. The search suite checks query validation,
-path handling, deduplication and result limits. Use step 5 for Roslyn symbol resolution
-in a live workspace. The plugin test uses isolated loopback servers.
-
-```powershell
-node tests/plugin-rebuild.test.mjs
-if ($LASTEXITCODE -ne 0) { throw 'Gate tests failed' }
-
-$vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-$csc = & $vswhere -latest -products * -requires Microsoft.Component.MSBuild -find 'MSBuild\Current\Bin\Roslyn\csc.exe' |
-    Select-Object -First 1
-if (-not $csc) { throw 'Visual Studio Roslyn compiler missing' }
-New-Item -ItemType Directory -Force -Path artifacts | Out-Null
-
-& $csc /nologo /out:artifacts\LauncherTests.exe tests\LauncherTests.cs `
-    src\DeepSeekHarness.Setup\BridgeInstaller.cs src\DeepSeekHarness.Setup\DshLocator.cs
-if ($LASTEXITCODE -ne 0) { throw 'Launcher test compilation failed' }
-& .\artifacts\LauncherTests.exe
-if ($LASTEXITCODE -ne 0) { throw 'Launcher tests failed' }
-
-& $csc /nologo /out:artifacts\IdeReportsTests.exe /reference:System.Web.Extensions.dll `
-    tests\IdeReportsTests.cs src\DeepSeekHarness.VS\IdeReports.cs
-if ($LASTEXITCODE -ne 0) { throw 'Report test compilation failed' }
-& .\artifacts\IdeReportsTests.exe
-if ($LASTEXITCODE -ne 0) { throw 'Report tests failed' }
-
-& $csc /nologo /out:artifacts\SearchReportsTests.exe /reference:System.Web.Extensions.dll `
-    tests\SearchReportsTests.cs src\DeepSeekHarness.VS\SearchReports.cs
-if ($LASTEXITCODE -ne 0) { throw 'Search report test compilation failed' }
-& .\artifacts\SearchReportsTests.exe
-if ($LASTEXITCODE -ne 0) { throw 'Search report tests failed' }
-```
+Run `.\tests\run-tests.ps1` from Windows PowerShell with Node.js and the VS Roslyn
+compiler. Use `-VsInstallRoot` to select a VS installation. Add `-Minute` for the
+60-second background job and concurrent polling test. The script runs isolated plugin,
+launcher, schema, diagnostic, output, build-event, TRX and job checks. Document outline
+checks run on an in-memory Roslyn workspace. This suite starts no IDE or project build.
+The live checks above exercise the actual services.
 
 For an optional MCP transport check, compile `tests/BridgeHarness.cs` with the C# files
 in `src/DeepSeekHarness.Bridge` and start that executable. With `@modelcontextprotocol/client`

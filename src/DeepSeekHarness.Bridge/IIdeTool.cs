@@ -32,9 +32,10 @@ namespace DeepSeekHarness.Bridge
         string Invoke(IReadOnlyDictionary<string, string> arguments);
     }
 
-    /// <summary>
-    /// Builds the JSON Schema objects the MCP tool list needs.
-    /// </summary>
+    /// <summary>Tools which can start or stop work, or change editor state.</summary>
+    public interface IIdeAction : IIdeTool { }
+
+    /// <summary>Builds the JSON Schema objects the MCP tool list needs.</summary>
     public static class ToolSchema
     {
         /// <summary>A schema for a tool that takes no arguments.</summary>

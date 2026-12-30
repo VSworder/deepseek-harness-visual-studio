@@ -6,24 +6,29 @@ using Microsoft.VisualStudio.Shell;
 
 namespace DeepSeekHarness.VS
 {
+    internal enum SourceOperation { Declarations, References, Outline, Open, Navigate }
+
     // Keep Roslyn types out of tool discovery. A missing language service must
     // only affect the search request, not the other tools or the review gate.
-    internal sealed class SearchTool : IIdeTool
+    internal class SearchTool : IIdeTool
     {
         private readonly IServiceProvider _services;
-        private readonly bool _references;
+        protected readonly SourceOperation Operation;
         private readonly CancellationToken _shutdown;
 
-        public SearchTool(IServiceProvider services, bool references, CancellationToken shutdown)
+        public SearchTool(IServiceProvider services, CancellationToken shutdown, SourceOperation operation)
         {
             _services = services;
-            _references = references;
+            Operation = operation;
             _shutdown = shutdown;
         }
 
-        public string Name => _references ? "find_references" : "find_symbols";
+        public virtual string Name => Operation == SourceOperation.Outline ? "get_document_symbols" : Operation == SourceOperation.References ? "find_references" : "find_symbols";
 
-        public string Description => _references
+        public virtual string Description => Operation == SourceOperation.Outline
+            ? "Before editing a loaded C# or VB document, inspect its types and members in source order, " +
+              "including unsaved edits. Use exact project for a linked file. Check warnings and truncated."
+            : Operation == SourceOperation.References
             ? "Before changing a C# or VB symbol, find its semantic references in the open solution. " +
               "Use a declaration or usage at file, line and column (1-based UTF-16). Specify project " +
               "for linked documents. Returns up to 200 source references, excluding declarations. " +
@@ -32,7 +37,8 @@ namespace DeepSeekHarness.VS
               "in the open solution. Optionally restrict by project. Returns up to 200 locations " +
               "with signatures and 1-based UTF-16 positions for find_references. Check warnings and truncated.";
 
-        public string InputSchemaJson => SearchQuery.Schema(_references);
+        public string InputSchemaJson => SearchQuery.Schema(Operation != SourceOperation.Declarations,
+            Operation == SourceOperation.Open || Operation == SourceOperation.Outline);
 
         public string Invoke(IReadOnlyDictionary<string, string> arguments)
         {
@@ -42,7 +48,7 @@ namespace DeepSeekHarness.VS
                 try
                 {
                     return ThreadHelper.JoinableTaskFactory.Run(
-                        () => RoslynSearch.RunAsync(_services, _references, arguments, search.Token));
+                        () => RoslynSearch.RunAsync(_services, Operation, arguments, search.Token));
                 }
                 catch (OperationCanceledException) when (search.IsCancellationRequested)
                 {
@@ -52,5 +58,17 @@ namespace DeepSeekHarness.VS
                 }
             }
         }
+    }
+
+    internal sealed class NavigationTool : SearchTool, IIdeAction
+    {
+        public NavigationTool(IServiceProvider services, CancellationToken shutdown, bool position)
+            : base(services, shutdown, position ? SourceOperation.Navigate : SourceOperation.Open) { }
+
+        public override string Name => Operation == SourceOperation.Navigate ? "navigate_to" : "open_file";
+        public override string Description => (Operation == SourceOperation.Navigate
+            ? "Show the user a declaration, usage or diagnostic in the VS editor at a 1-based line and UTF-16 column. "
+            : "Open a source document in the VS editor when the user wants to view the file. ") +
+            "Changes editor focus. Loaded C# and VB documents only. Specify project for linked files.";
     }
 }

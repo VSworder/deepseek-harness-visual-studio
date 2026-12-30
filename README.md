@@ -11,7 +11,7 @@ of DeepSeek. VS Code has its own extensions.
 
 ## Install and launch
 
-The **0.2.4 local preview** uses one x64 VSIX and requires .NET Framework 4.8.
+The **0.2.5 local preview** uses one x64 VSIX and requires .NET Framework 4.8.
 The table lists installation targets. The manifest excludes VS 2026 18.0–18.9.
 
 | Target host | Session window |
@@ -19,7 +19,7 @@ The table lists installation targets. The manifest excludes VS 2026 18.0–18.9.
 | Visual Studio 2026 18.10 or later within 18.x | Integrated terminal tab |
 | Visual Studio 2022 17.14 | Separate console window |
 
-The same 0.2.4 package passed declaration and reference searches in isolated
+The same 0.2.5 package passed searches, document outlines and editor navigation in isolated
 VS 2022 17.14 and VS 2026 18.13 instances. The [test guide](docs/testing.md)
 includes a C# and Visual Basic solution you can generate to repeat these checks.
 
@@ -53,7 +53,7 @@ errors in `%LOCALAPPDATA%\DeepSeekHarness\vs-extension.log`. Check DSH output fo
 `entry did not activate` or `vs-gate:` warnings. Verify review with an actual test edit
 even when the browser opens and MCP tools work.
 
-## Seven read-only MCP tools
+## MCP tools
 
 | Tool | When to use it |
 | --- | --- |
@@ -64,12 +64,44 @@ even when the browser opens and MCP tools work.
 | `mcp__vs__get_errors` | Read the currently filtered VS Error List. Optionally pass `{"file":"App/Program.cs"}` for an exact solution-relative or absolute path |
 | `mcp__vs__find_symbols` | Find type and member declarations by exact short name and compare overloads by signature |
 | `mcp__vs__find_references` | Find uses of the symbol at a specific source position across the solution |
+| `mcp__vs__get_document_symbols` | Inspect up to 200 types and members in source order, including unsaved edits |
+| `mcp__vs__get_output_window` | Read the tail of the Build or Test Explorer pane with e.g. `{"source":"test","maxChars":2000}`. Defaults to `build` and 8192 UTF-16 units, maximum 32768 |
+| `mcp__vs__get_job` | Poll for progress, results and errors by job ID without another prompt |
+| `mcp__vs__open_file` | Bring a loaded C# or VB source file into focus in the editor |
+| `mcp__vs__navigate_to` | Move the caret to a specific source position |
+| `mcp__vs__build_solution` | Request a VS build of the saved solution in its current configuration |
+| `mcp__vs__run_tests` | Request a `dotnet test --no-restore` run with TRX counts, failing cases and stack traces |
+| `mcp__vs__cancel_job` | Request cancellation of one job, even while awaiting approval, without a second prompt |
 
-The last four tools require a saved solution and return JSON as MCP text. Check `warnings`
+The first three return descriptive text. The others return JSON as MCP text. Check `warnings`
 and `truncated`. The project report lists up to 200 loaded projects and 100 reference names
 per project where the project system exposes them. The diagnostics report returns up to 200
 matching entries with 1-based positions and `null` for missing fields. It never starts a
 build. An empty list does not establish that a build passed.
+
+For the outline and editor tools, supply `file` and, for navigation, 1-based `line` and
+UTF-16 `column`. Only loaded C# or VB source documents are eligible. Use `project` for
+ambiguous linked files. With an explicit bridge the plugin asks DSH before either
+focus-changing operation. Read-only calls add no approval step.
+
+### Build and test
+
+Save changes first. Check the solution and operation in VS for every run. **Allow once**
+starts it. Closing the window rejects it. Only run trusted projects. Project code can
+read or write files and access the network outside the diff review. Tests require the
+system .NET SDK, restored projects and an adapter that produces TRX. They use the SDK's
+default test configuration.
+
+Pass `{}` or `{"timeoutSeconds":600}`. The limit is 1–3600 seconds including approval.
+Poll `get_job` every few seconds with `{"jobId":"…"}` while the state is
+`awaiting_approval`, `running` or `cancelling`. One job can run per instance. The bridge
+retains the last 16 in memory. VS can take time to cancel. Check VS if the result says
+`mayStillBeRunning`.
+
+VS build events determine the outcome. The Error List can lag or hide items. Output
+panes can span multiple runs. Check `status` and `warning` when a buffer is unavailable.
+The separate CLI test process returns its output with the job. See the
+[job protocol](docs/protocol.md#build-and-test-jobs) for states and limitations.
 
 ### Find the callers of one overload
 
@@ -108,7 +140,7 @@ results to estimate the impact of a change.
   workspace writes such as `Set-Content`, output redirection, `sed -i` and `git checkout --`.
   A newly encountered tool that appears to write files also triggers a request on first use
   per tool name and session. Both checks log warnings in DSH and produce no VS diff.
-- Ordinary reads, builds, tests and `bin` or `obj` outputs generally pass through these
+- Ordinary shell reads, builds, tests and `bin` or `obj` outputs generally pass through these
   extra checks. The heuristics can misclassify commands and miss writes inside scripts,
   computed paths or directory changes in a persistent shell. Keep DSH permissions in place.
 
@@ -133,8 +165,9 @@ dsh plugin add "github:VSworder/deepseek-harness-visual-studio#packages/dsh-plug
 ```
 
 Both options normally discover the VS bridge through lock files for diff review and MCP
-tools. Without explicit bridge environment variables, the extra shell and new-tool checks
-stay off. If no bridge is reachable, normal DSH policy applies. With multiple VS instances,
+tools. Without explicit bridge environment variables, the extra shell, navigation and
+new-tool checks stay off. The build and test tools still require confirmation in VS.
+If no bridge is reachable, normal DSH policy applies. With multiple VS instances,
 start from the intended window's menu and confirm the connection with `get_environment`.
 
 ## Uninstall
@@ -152,7 +185,7 @@ reference assemblies. VS 2026 MSBuild can drive the build. Use `-VsInstallRoot` 
 the 17.14 installation root.
 
 ```powershell
-node tests/plugin-rebuild.test.mjs
+.\tests\run-tests.ps1
 .\build.ps1
 ```
 

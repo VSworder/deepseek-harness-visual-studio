@@ -8,14 +8,14 @@
 
 ## 安装和启动
 
-**0.2.4 本地预览版**使用一个 x64 VSIX，要求 .NET Framework 4.8。下表列出安装目标，VS 2026 18.0–18.9 不在范围内。
+**0.2.5 本地预览版**使用一个 x64 VSIX，要求 .NET Framework 4.8。下表列出安装目标，VS 2026 18.0–18.9 不在范围内。
 
 | 目标宿主 | 会话窗口 |
 | --- | --- |
 | Visual Studio 2026 18.10 及更高的 18.x | VS 内置终端标签页 |
 | Visual Studio 2022 17.14 | 独立控制台窗口 |
 
-同一份 0.2.4 包已在 VS 2022 17.14 和 VS 2026 18.13 的隔离实例中通过声明与引用查找测试。[测试说明](docs/testing.md)包含生成 C# 和 Visual Basic 混合解决方案的复测步骤。
+同一份 0.2.5 包已在 VS 2022 17.14 和 VS 2026 18.13 隔离实例中验证声明、引用、文件结构和编辑器定位。[测试说明](docs/testing.md)包含生成 C# 和 Visual Basic 混合解决方案的复测步骤。
 
 1. 安装并配置 DSH。可用 `npm install -g @deepseek-ai/dsh` 安装，确保 VS 可以找到 `dsh.cmd`。
 2. 关闭 VS，双击对应版本的 `DeepSeekHarness.VisualStudio.vsix` 安装。重新打开 VS 和一个已保存的解决方案。
@@ -33,7 +33,7 @@
 
 如果没有弹出 diff，先在 **Status…** 核对桥接服务、插件路径、启动器和本次 VS 进程的工具调用次数。通过 **Open log** 查看 `%LOCALAPPDATA%\DeepSeekHarness\vs-extension.log` 中的启动信息、审阅决定、工具耗时和错误。检查 DSH 输出中是否出现 `entry did not activate` 或 `vs-gate:` 警告。能打开网页或调用 MCP 工具，仍需另行验证文件审阅。
 
-## 七个只读 MCP 工具
+## MCP 工具
 
 | 工具 | 何时使用 |
 | --- | --- |
@@ -44,8 +44,26 @@
 | `mcp__vs__get_errors` | 读取 VS 当前筛选后的错误列表。可用 `{"file":"App/Program.cs"}` 按解决方案相对路径或绝对路径精确筛选 |
 | `mcp__vs__find_symbols` | 按精确短名查找类型和成员声明，通过签名区分重载 |
 | `mcp__vs__find_references` | 从源码中的具体位置确定符号，在整个解决方案中查找其引用 |
+| `mcp__vs__get_document_symbols` | 按源码顺序列出当前 C# 或 VB 文档的类型、成员和签名，包含未保存的改动，最多 200 条 |
+| `mcp__vs__get_output_window` | 读取 VS 构建或 Test Explorer 输出的末尾，如 `{"source":"test","maxChars":2000}`。默认读取 `build` 的 8192 个 UTF-16 单元，上限 32768 |
+| `mcp__vs__get_job` | 用 `jobId` 查询任务进度、结果、错误及警告，无需再次审批 |
+| `mcp__vs__open_file` | 在 VS 中打开指定的 C# 或 VB 源码文档，改变编辑器焦点 |
+| `mcp__vs__navigate_to` | 打开文档并把光标定位到指定行列 |
+| `mcp__vs__build_solution` | 经 VS 单次确认，按当前配置构建已保存的解决方案，返回任务编号 |
+| `mcp__vs__run_tests` | 经 VS 单次确认，在当前解决方案运行 `dotnet test --no-restore`，汇总 TRX 计数、失败用例和堆栈 |
+| `mcp__vs__cancel_job` | 用任务编号请求取消，包括仍待确认的任务，不再弹窗 |
 
-后四个工具需要已保存的解决方案，通过 MCP 文本返回 JSON。请检查 `warnings` 和 `truncated`。最多列出 200 个项目，每个项目最多列出 100 个引用名称。部分项目系统无法提供所有字段。诊断最多返回 200 条，行列从 1 开始，缺失字段为 `null`。读取错误列表不会启动构建，空列表也不能证明构建通过。
+前三个工具返回描述文本，其余通过 MCP 文本返回 JSON。请检查 `warnings` 和 `truncated`。最多列出 200 个项目，每个项目最多列出 100 个引用名称。部分项目系统无法提供所有字段。诊断最多返回 200 条，行列从 1 开始，缺失字段为 `null`。读取错误列表不会启动构建，空列表也不能证明构建通过。
+
+文件结构和打开文件需要 `file`，导航还需要从 1 开始的 `line` 和 UTF-16 `column`。只接受当前解决方案已加载的 C# 或 VB 源码文档，链接文件有歧义时补充 `project`。显式连接 VS 时，插件会把改变编辑器焦点的两项操作交给 DSH 询问。只读查询不增加审批。
+
+### 构建与测试
+
+先自行保存改动。每次启动都要在 VS 核对目标和操作，点 **Allow once** 才会执行，关闭窗口视作拒绝。项目代码可以读写文件、访问网络，且不经过文件 diff，请只运行可信项目。测试需要系统 .NET SDK、已还原的项目和支持 TRX 的测试适配器，使用 SDK 默认测试配置。
+
+启动时传 `{}` 或 `{"timeoutSeconds":600}`，范围 1 到 3600 秒，包含等待审批的时间。用返回的 `{"jobId":"…"}` 每隔几秒调用 `get_job`。处于 `awaiting_approval`、`running` 或 `cancelling` 时继续等待。每个实例一次只能运行一个任务，内存保留最近 16 个。取消可能需要等待 VS 完成，若 `mayStillBeRunning` 为真，请到 VS 核实。
+
+原生构建以 VS 构建事件为准。错误列表受筛选和刷新延迟影响。输出窗格可能包含多次运行，尚无可读缓冲区时检查 `status` 和 `warning`。命令行测试的输出在任务结果里，和 Test Explorer 窗格分开。[任务协议](docs/protocol.md#build-and-test-jobs)列出了各状态和限制。
 
 ### 查找某个重载的调用位置
 
@@ -61,7 +79,7 @@
 - 插件在 DSH 的 `tools/pre-execute` 阶段处理 `write`、`edit` 和 `str_replace_editor` 的 `create`、`insert`、`str_replace`，按磁盘内容和参数重建提议。`view` 等读取操作不弹 diff。无法匹配或有歧义的替换由 DSH 自己拒绝。
 - 通过 VS 菜单启动时，启动器明确指定当前桥的端口和令牌。桥失联、答复无效或无法显示 diff 时，插件会请求 DSH 原生审批。若桥确认会话不属于该工作区，则交回 DSH 常规权限流程。
 - 仅在明确指定桥的会话中，插件会对疑似修改工作区的常见 Shell 命令请求 DSH 审批，例如 `Set-Content`、输出重定向、`sed -i`、`git checkout --`。对疑似新增的文件写入工具，每个会话按名称首次遇到时请求审批。两者都会在 DSH 里记录警告，不生成 VS diff。
-- 普通读取、构建、测试和 `bin`、`obj` 产物通常不会触发额外提示。判断依赖命令和路径的写法，可能误报，也可能漏掉脚本内部写入、动态路径或持久 Shell 切换目录后的操作。仍需保留 DSH 的权限控制。
+- Shell 中的普通读取、构建、测试和 `bin`、`obj` 产物通常不会触发额外提示。判断依赖命令和路径的写法，可能误报，也可能漏掉脚本内部写入、动态路径或持久 Shell 切换目录后的操作。仍需保留 DSH 的权限控制。
 
 ## 从自己的终端启动
 
@@ -78,7 +96,7 @@ dsh.cmd --profile web --patch "$patch" --host 127.0.0.1 --port 0
 dsh plugin add "github:VSworder/deepseek-harness-visual-studio#packages/dsh-plugin-vs-gate"
 ```
 
-两种方式通常都通过锁文件发现 VS，可使用 diff 和只读工具。没有显式桥接环境变量时，插件不启用额外的 Shell 和新工具提示。找不到可用桥时，DSH 继续按原有权限规则处理。打开多个 VS 窗口时，建议从目标窗口的菜单启动，并用 `get_environment` 核对实例。
+两种方式通常都通过锁文件发现 VS，可使用 diff 和 MCP 工具。没有显式桥接环境变量时，插件不启用额外的 Shell、新工具和导航提示。构建与测试工具仍须在 VS 内确认。找不到可用桥时，DSH 继续按原有权限规则处理。打开多个 VS 窗口时，建议从目标窗口的菜单启动，并用 `get_environment` 核对实例。
 
 ## 卸载
 
@@ -89,7 +107,7 @@ dsh plugin add "github:VSworder/deepseek-harness-visual-studio#packages/dsh-plug
 构建需要本机 VS 2022 17.14 的 **Visual Studio 扩展开发**组件和 .NET Framework 4.8 目标包。`build.ps1` 用 `vswhere` 查找 17.14 的引用程序集，允许使用 VS 2026 的 MSBuild 驱动构建。`-VsInstallRoot` 指向 17.14 安装根目录。
 
 ```powershell
-node tests/plugin-rebuild.test.mjs
+.\tests\run-tests.ps1
 .\build.ps1
 ```
 

@@ -49,6 +49,7 @@ namespace DeepSeekHarness.VS
         private BridgeLock _lock;
         private IWorkspaceMatcher _matcher;
         private InstallResult _install;
+        private readonly JobQueue _jobs = new JobQueue(Log);
 
         protected override async Task InitializeAsync(CancellationToken cancellationToken,
                                                      IProgress<ServiceProgressData> progress)
@@ -141,8 +142,16 @@ namespace DeepSeekHarness.VS
                 new OpenFilesTool(this),
                 new SolutionInfoTool(this),
                 new ErrorListTool(this),
-                new SearchTool(this, references: false, shutdown: DisposalToken),
-                new SearchTool(this, references: true, shutdown: DisposalToken)
+                new SearchTool(this, DisposalToken, SourceOperation.Declarations),
+                new SearchTool(this, DisposalToken, SourceOperation.References),
+                new SearchTool(this, DisposalToken, SourceOperation.Outline),
+                new NavigationTool(this, DisposalToken, position: false),
+                new NavigationTool(this, DisposalToken, position: true),
+                new OutputWindowTool(this),
+                new StartJobTool(this, _matcher, _jobs, Log, test: false),
+                new StartJobTool(this, _matcher, _jobs, Log, test: true),
+                new JobStatusTool(_jobs),
+                new CancelJobTool(_jobs)
             };
         }
 
@@ -159,7 +168,8 @@ namespace DeepSeekHarness.VS
             var timer = System.Diagnostics.Stopwatch.StartNew();
             try
             {
-                if (tool is SearchTool) return tool.Invoke(arguments);
+                if (tool is SearchTool || tool is StartJobTool || tool is JobStatusTool)
+                    return tool.Invoke(arguments);
                 return JoinableTaskFactory.Run(async () =>
                 {
                     await JoinableTaskFactory.SwitchToMainThreadAsync();
@@ -430,6 +440,7 @@ namespace DeepSeekHarness.VS
                 }
 
                 // The bridge is writing a lock file into this tree, so stop it first.
+                _jobs.Dispose();
                 try { _server?.Dispose(); } catch { }
                 try { _lock?.Delete(BridgeInstaller.HookDirectory); } catch { }
                 _server = null;
@@ -587,6 +598,7 @@ namespace DeepSeekHarness.VS
         {
             if (disposing)
             {
+                _jobs.Dispose();
                 try { _lock?.Delete(BridgeInstaller.HookDirectory); } catch (Exception ex) { Log(ex.Message); }
                 try { File.Delete(BridgeInstaller.StartScriptPath); } catch (Exception ex) { Log(ex.Message); }
                 try { _server?.Dispose(); } catch (Exception ex) { Log(ex.Message); }

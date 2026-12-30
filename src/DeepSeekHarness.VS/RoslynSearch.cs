@@ -15,10 +15,11 @@ namespace DeepSeekHarness.VS
 {
     internal static class RoslynSearch
     {
-        public static async Task<string> RunAsync(IServiceProvider services, bool references,
+        public static async Task<string> RunAsync(IServiceProvider services, SourceOperation operation,
             IReadOnlyDictionary<string, string> arguments, CancellationToken token)
         {
-            var query = SearchQuery.Parse(references, arguments);
+            bool fileOnly = operation == SourceOperation.Open || operation == SourceOperation.Outline;
+            var query = SearchQuery.Parse(operation != SourceOperation.Declarations, arguments, fileOnly);
             await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync(token);
             var model = services.GetService(typeof(SComponentModel)) as IComponentModel;
             var workspace = model?.GetService<VisualStudioWorkspace>();
@@ -28,24 +29,20 @@ namespace DeepSeekHarness.VS
             // Use one immutable snapshot, including any unsaved editor buffers.
             var solution = workspace.CurrentSolution;
             await TaskScheduler.Default;
-            return await SearchAsync(solution, references, query, token).ConfigureAwait(false);
+            if (fileOnly || operation == SourceOperation.Navigate)
+            {
+                var document = ResolveDocument(solution, query);
+                if (operation == SourceOperation.Outline) return await DocumentOutline.RenderAsync(document, token).ConfigureAwait(false);
+                return await EditorNavigation.OpenAsync(services, workspace, document, query, token).ConfigureAwait(false);
+            }
+            return await SearchAsync(solution, operation == SourceOperation.References, query, token).ConfigureAwait(false);
         }
 
         internal static async Task<string> SearchAsync(Solution solution, bool references,
             SearchQuery query, CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
-            if (string.IsNullOrWhiteSpace(solution?.FilePath))
-                throw new InvalidOperationException("Open a saved solution in Visual Studio before searching.");
-
-            var projects = solution.Projects.Where(p => Supported(p) &&
-                (query.Project == null || p.Name == query.Project)).ToArray();
-            if (projects.Length == 0)
-                throw new InvalidOperationException(query.Project == null
-                    ? "No C# or Visual Basic projects are loaded in the current solution."
-                    : "No loaded C# or Visual Basic project has the exact project name supplied.");
-            if (query.Project != null && projects.Length > 1)
-                throw new InvalidOperationException("The project name is ambiguous in the current solution.");
+            var projects = Scope(solution, query);
 
             var hits = new List<SearchHit>();
             var seen = new HashSet<(ProjectId, SyntaxTree, int, string, string)>();
@@ -97,16 +94,7 @@ namespace DeepSeekHarness.VS
                 return Render(false);
             }
 
-            var ids = new HashSet<ProjectId>(projects.Select(p => p.Id));
-            var documents = solution.GetDocumentIdsWithFilePath(query.ResolveFile(solution.FilePath))
-                .Where(id => ids.Contains(id.ProjectId)).Select(id => solution.GetDocument(id))
-                .Where(doc => doc != null).ToArray();
-            if (documents.Length == 0)
-                throw new ArgumentException("The file is not a loaded C# or Visual Basic document in the selected scope.");
-            if (documents.Length > 1)
-                throw new ArgumentException("The file belongs to multiple documents. Supply a unique project name.");
-
-            var document = documents[0];
+            var document = ResolveDocument(solution, query, projects);
             var target = await ResolveSymbolAsync(document, query, token).ConfigureAwait(false);
             symbol = new SearchHit
             {
@@ -129,6 +117,37 @@ namespace DeepSeekHarness.VS
                     return Render(true);
             }
             return Render(false);
+        }
+
+        private static Project[] Scope(Solution solution, SearchQuery query)
+        {
+            if (string.IsNullOrWhiteSpace(solution?.FilePath))
+                throw new InvalidOperationException("Open a saved solution in Visual Studio before searching.");
+
+            var projects = solution.Projects.Where(p => Supported(p) &&
+                (query.Project == null || p.Name == query.Project)).ToArray();
+            if (projects.Length == 0)
+                throw new InvalidOperationException(query.Project == null
+                    ? "No C# or Visual Basic projects are loaded in the current solution."
+                    : "No loaded C# or Visual Basic project has the exact project name supplied.");
+            if (query.Project != null && projects.Length > 1)
+                throw new InvalidOperationException("The project name is ambiguous in the current solution.");
+            return projects;
+        }
+
+        internal static Document ResolveDocument(Solution solution, SearchQuery query, Project[] projects = null)
+        {
+            projects = projects ?? Scope(solution, query);
+            var ids = new HashSet<ProjectId>(projects.Select(p => p.Id));
+            var documents = solution.GetDocumentIdsWithFilePath(query.ResolveFile(solution.FilePath))
+                .Where(id => ids.Contains(id.ProjectId)).Select(id => solution.GetDocument(id))
+                .Where(doc => doc != null).ToArray();
+            if (documents.Length == 0)
+                throw new ArgumentException("The file is not a loaded C# or Visual Basic document in the selected scope.");
+            if (documents.Length > 1)
+                throw new ArgumentException("The file belongs to multiple documents. Supply a unique project name.");
+
+            return documents[0];
         }
 
         private static bool Supported(Project project) => project.SupportsCompilation &&

@@ -347,8 +347,16 @@ const listener = await loadListener(warnings);
       check(`shell keeps downstream ${kind}`, await invoke('pwsh', write, policy), policy);
     }
     for (const name of ['read', 'get_patch', 'read_file', 'mcp__vs__get_environment',
-      'mcp__vs__find_symbols', 'mcp__vs__find_references', 'run_tests', 'todo_write', 'mcp__other__delete_issue']) {
+      'mcp__vs__find_symbols', 'mcp__vs__find_references', 'mcp__vs__get_errors', 'mcp__vs__get_document_symbols',
+      'mcp__vs__get_output_window', 'mcp__vs__get_job', 'mcp__vs__cancel_job', 'mcp__vs__build_solution',
+      'mcp__vs__run_tests', 'run_tests', 'todo_write', 'mcp__other__delete_issue']) {
       check(`unrelated tool: ${name}`, await invoke(name, {}), downstream);
+    }
+    for (const name of ['mcp__vs__open_file', 'mcp__vs__navigate_to']) {
+      check(name + ' asks before moving focus', (await invoke(name, {})).kind, 'ask');
+      check(name + ' asks again', (await invoke(name, {})).kind, 'ask');
+      const deny = { kind: 'deny', reason: 'existing policy' };
+      check(name + ' keeps deny', await invoke(name, {}, deny), deny);
     }
     for (const name of ['apply_patch', 'multiEdit', 'mcp__other__write_file', 'update_file']) {
       const before = warnings.length;

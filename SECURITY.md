@@ -39,9 +39,10 @@ explicitly installs a dependency into the selected DSH profile.
 ## What an authenticated client can access
 
 - `/health` reports the listener's status and port.
-- `/mcp` provides [seven read-only tools](README.md#seven-read-only-mcp-tools). They can
+- The [MCP tools](README.md#mcp-tools) can
   expose file paths, unsaved selected text or the caret line, solution and project metadata,
-  reference names, and diagnostic messages. Roslyn searches can also reveal symbol
+  reference names, diagnostic messages and Output pane text from earlier runs.
+  Treat project output as untrusted data. Roslyn searches can also reveal symbol
   signatures and usage locations from unsaved edits and linked documents outside
   the solution directory. An authenticated client can query the VS
   instance even if its own working directory differs. DSH may include tool results and
@@ -50,6 +51,26 @@ explicitly installs a dependency into the selected DSH profile.
   caller-supplied session directory with its workspace for routing. That check does not
   establish that the target file is inside the workspace. The DSH tool performs the actual
   edit after the remaining checks pass.
+
+Navigation can bring loaded C# or VB documents, including linked files, into focus and
+move the caret. The DSH gate requests approval for this in explicitly connected
+sessions. A direct authenticated client can navigate without this gate.
+
+## Running project code
+
+Only approve builds or tests for trusted solutions. VS asks each time, including for
+direct MCP calls. The prompt shows the target, and closing it rejects the operation.
+The bridge has no command-line passthrough. A build can run arbitrary project targets,
+generators, analyzers and scripts. Tests execute project code too. They run with your
+account permissions outside DSH's tool sandbox. They may change files without a diff,
+access local credentials or use the network. Check the project and working tree again
+if files changed while the request was pending.
+
+Any authenticated client with the job ID can inspect or cancel that job. The last 16
+jobs in this instance may include log fragments, exception messages, paths and stack
+traces. Temporary TRX files are removed after parsing when possible. Check warnings for
+cleanup failures. Stopping work cannot roll back side effects. Inspect VS if a build's
+completion is unconfirmed. The MCP read/action hints themselves enforce no policy.
 
 ## Review limits
 
