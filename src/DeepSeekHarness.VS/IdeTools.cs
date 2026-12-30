@@ -131,8 +131,12 @@ namespace DeepSeekHarness.VS
             var cookies = new uint[16];
             uint fetched;
 
-            while (enumerator.Next((uint)cookies.Length, cookies, out fetched) == 0 && fetched > 0)
+            // S_FALSE means a partial batch. That is the only batch in a
+            // typical editor with fewer than sixteen documents open.
+            while (true)
             {
+                Microsoft.VisualStudio.ErrorHandler.ThrowOnFailure(
+                    enumerator.Next((uint)cookies.Length, cookies, out fetched));
                 for (var i = 0u; i < fetched; i++)
                 {
                     uint flags, readLocks, editLocks;
@@ -144,6 +148,7 @@ namespace DeepSeekHarness.VS
                                             out moniker, out hierarchy, out itemId, out docData) != 0)
                         continue;
 
+                    if (docData != IntPtr.Zero) System.Runtime.InteropServices.Marshal.Release(docData);
                     if (string.IsNullOrEmpty(moniker)) continue;
 
                     var line = (string.Equals(moniker, activePath, StringComparison.OrdinalIgnoreCase) ? "* " : "  ") + moniker;
@@ -180,6 +185,8 @@ namespace DeepSeekHarness.VS
                 if (monitorSelection.GetCurrentSelection(out hierarchyPointer, out itemId, out multiSelect, out selectionContainer) != 0)
                     return null;
 
+                if (selectionContainer != IntPtr.Zero)
+                    System.Runtime.InteropServices.Marshal.Release(selectionContainer);
                 if (hierarchyPointer == IntPtr.Zero) return null;
 
                 try

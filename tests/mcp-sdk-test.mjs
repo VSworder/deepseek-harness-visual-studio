@@ -23,7 +23,10 @@ const client = new Client({ name: 'mcp-sdk-test', version: '1.0.0' });
 function report(label, fn) {
   return fn().then(
     (value) => console.log(`OK   ${label}  ${value}`),
-    (error) => console.log(`FAIL ${label}  ${error.message}`),
+    (error) => {
+      process.exitCode = 1;
+      console.error(`FAIL ${label}  ${error.message}`);
+    },
   );
 }
 
@@ -33,18 +36,22 @@ try {
     return 'connected';
   });
 
-  await report('tools/list', async () => {
-    const result = await client.listTools();
-    const names = (result.tools || []).map((t) => t.name);
-    return `${names.length} tool(s): ${names.join(', ') || '(none)'}`;
-  });
-
-  const listed = await client.listTools().catch(() => ({ tools: [] }));
-  for (const tool of listed.tools || []) {
+  const listed = await client.listTools();
+  const names = listed.tools.map(t => t.name);
+  if (!names.length) throw new Error('No tools registered');
+  console.log(`OK   tools/list  ${names.length} tool(s): ${names.join(', ')}`);
+  for (const tool of listed.tools) {
+    // Semantic calls need symbols from a known solution. The live fixture
+    // exercises them with concrete arguments and expected source positions.
+    if (tool.inputSchema?.required?.length) {
+      console.log(`SKIP tools/call ${tool.name}  run search-vs.test.mjs on the fixture`);
+      continue;
+    }
     await report(`tools/call ${tool.name}`, async () => {
       const result = await client.callTool({ name: tool.name, arguments: {} });
       const text = (result.content || []).map((c) => c.text ?? '').join(' ');
-      return (result.isError ? 'isError=true ' : '') + text.slice(0, 300);
+      if (result.isError) throw new Error(text.slice(0, 300));
+      return text.slice(0, 300);
     });
   }
 

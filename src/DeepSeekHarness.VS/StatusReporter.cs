@@ -27,105 +27,28 @@ namespace DeepSeekHarness.VS
             _log = log ?? (_ => { });
         }
 
-        /// <summary>Builds the plain-text report shown to the user.</summary>
-        public string BuildReport()
+        public string BuildReport(int? port, InstallResult install, IEnumerable<KeyValuePair<string, int>> calls)
         {
             var report = new StringBuilder();
-
             report.AppendLine("DeepSeek Harness for Visual Studio");
-            report.AppendLine(new string('=', 50));
             report.AppendLine();
-
-            var ready = ReportGate(report);
-            ReportBridge(report);
+            var available = port.HasValue && File.Exists(BridgeLock.PathFor(BridgeInstaller.HookDirectory, port.Value));
+            Line(report, "VS bridge", available ? "listening on 127.0.0.1:" + port : "unavailable or lock missing");
+            Line(report, "gate plugin", File.Exists(BridgeInstaller.PluginEntryPath) ? BridgeInstaller.PluginEntryPath : "MISSING");
+            Line(report, "bridge patch", File.Exists(BridgeInstaller.HookPatchPath) ? BridgeInstaller.HookPatchPath : "MISSING");
+            Line(report, "Start session", install?.CanStartSession == true ? "DSH Web" : "unavailable (check dsh.cmd and patch)");
+            Line(report, "Optional TUI", install?.CanStartTuiSession == true ? "available" : "unavailable (Web does not require it)");
+            report.AppendLine();
+            report.AppendLine("A running DSH session needs the gate plugin loaded to use this bridge.");
+            report.AppendLine("Verify a test edit in the native diff before relying on review.");
+            report.AppendLine();
+            report.AppendLine("Tool calls in this VS instance");
+            if (!calls.Any()) report.AppendLine("  No calls yet.");
+            foreach (var call in calls.OrderBy(c => c.Key))
+                Line(report, call.Key, call.Value.ToString());
+            report.AppendLine();
             ReportLogTail(report);
-
-            report.AppendLine();
-            report.AppendLine(ready
-                ? "Result: the gate is armed. Edits wait for the diff window."
-                : "Result: the gate is NOT armed. Edits will be written without asking.");
-
             return report.ToString();
-        }
-
-        /// <summary>
-        /// Whether a file exists and is non-empty. A zero-byte plugin would load as an empty
-        /// module, which reports as installed and gates nothing.
-        /// </summary>
-        private static bool IsUsableFile(string path)
-        {
-            try { return File.Exists(path) && new FileInfo(path).Length > 0; }
-            catch (IOException) { return false; }
-            catch (UnauthorizedAccessException) { return false; }
-        }
-        /// <summary>Returns true when a gated session could actually be started.</summary>
-        private bool ReportGate(StringBuilder report)
-        {
-            report.AppendLine("Diff gate");
-
-            var tuiCommand = DshLocator.FindTuiCommand();
-
-            var pluginEntry = BridgeInstaller.PluginEntryPath;
-            var patch = BridgeInstaller.HookPatchPath;
-
-            var pluginOk = IsUsableFile(pluginEntry);
-            var patchOk = File.Exists(patch);
-
-            Line(report, "gate plugin", pluginOk ? pluginEntry : "MISSING");
-            Line(report, "bridge patch", patchOk ? patch : "MISSING");
-            report.AppendLine();
-
-            Line(report, "tui launcher", tuiCommand ?? "NOT FOUND");
-            Line(report, "dsh launcher", DshLocator.FindDshCommand() ?? "NOT FOUND");
-
-            var ready = tuiCommand != null && pluginOk && patchOk;
-
-            if (!ready)
-            {
-                report.AppendLine();
-                report.AppendLine("  A session started now would run WITHOUT the diff gate.");
-                report.AppendLine("  Fix what is missing above:");
-                report.AppendLine();
-                if (!pluginOk)
-                    report.AppendLine("      restart Visual Studio to rewrite the gate plugin");
-                if (tuiCommand == null)
-                    report.AppendLine("      npm install -g @deepseek-harness-tui/dsh-tui");
-                report.AppendLine("      then restart Visual Studio");
-                report.AppendLine();
-            }
-
-            report.AppendLine();
-            return ready;
-        }
-
-        private void ReportBridge(StringBuilder report)
-        {
-            report.AppendLine("Bridge endpoint");
-
-            var directory = BridgeLock.DefaultDirectory;
-            Line(report, "lock dir", directory);
-
-            var locks = new List<string>();
-            try
-            {
-                if (Directory.Exists(directory))
-                    locks.AddRange(Directory.GetFiles(directory, "*.lock"));
-            }
-            catch (IOException) { }
-            catch (UnauthorizedAccessException) { }
-
-            if (locks.Count == 0)
-            {
-                Line(report, "lock file", "none (no Visual Studio instance is listening)");
-            }
-            else
-            {
-                Line(report, "lock file", locks.Count == 1
-                    ? Path.GetFileName(locks[0])
-                    : locks.Count + " instances: " + string.Join(", ", locks.Select(Path.GetFileName)));
-            }
-
-            report.AppendLine();
         }
 
         private void ReportLogTail(StringBuilder report)

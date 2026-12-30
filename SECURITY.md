@@ -1,112 +1,81 @@
-# Security
+# Security and data boundaries
 
-> **Unofficial.** Community-built, not affiliated with or supported by DeepSeek.
+This community extension connects DeepSeek Harness (DSH) to the active Visual Studio
+instance. It adds a review step for supported file operations. **Keep DSH's permission and
+sandbox policies in place.** The gate cannot enforce a boundary around every file write.
 
-What this extension can do, what it deliberately cannot, and where the trust boundaries are.
-Written to be checkable: every claim below names the file that enforces it.
+## Local services and credentials
 
-## The short version
+[BridgeServer](src/DeepSeekHarness.Bridge/BridgeServer.cs) listens on
+`http://127.0.0.1:<port>/`. Every route, including `/health`, `/permission` and `/mcp`,
+requires the `x-dsh-vs-authorization` header. The extension generates a fresh token for
+each bridge instance.
 
-Nothing listens on a network interface, nothing is installed into your DeepSeek Harness
-profile, and the extension runs no shell commands. The one non-obvious boundary is that the
-bridge trusts any process running as **you** — which is the same set of processes that could
-edit your files directly, so the token grants no new capability.
+[BridgeInstaller](src/DeepSeekHarness.Setup/BridgeInstaller.cs) and
+[BridgeLock](src/DeepSeekHarness.Bridge/BridgeLock.cs) normally write runtime files
+under `%LOCALAPPDATA%\DeepSeekHarness\`. For an experimental Visual Studio instance
+started with `/RootSuffix <suffix>`, the extension uses a separate
+`%LOCALAPPDATA%\DeepSeekHarness.<suffix>\` directory.
 
-## Trust boundaries
-
-### The bridge is loopback only
-
-`BridgeServer` binds exactly one prefix:
-
-```
-http://127.0.0.1:<port>/
-```
-
-(`src/DeepSeekHarness.Bridge/BridgeServer.cs`)
-
-No wildcard, no `+`, no `localhost` alias, no IPv6. A machine on the same network cannot
-reach it. The port is chosen from the first free one at startup and written to a lock file.
-
-### Requests are authenticated with a per-instance token
-
-Every route except `/health` requires the `x-dsh-vs-authorization` header, compared in
-constant time:
-
-```csharp
-for (var i = 0; i < presented.Length; i++) diff |= presented[i] ^ _authToken[i];
-```
-
-The token is a fresh `Guid.NewGuid().ToString("D")` per Visual Studio instance, so it is not
-reused across restarts and not shared between two open instances.
-
-### What the token is worth to someone who steals it
-
-The token is written to disk in three places, all under `%LOCALAPPDATA%\DeepSeekHarness\`:
-`dsh-patch.yml` (`headers`), `start.cmd` (`set DSH_VS_BRIDGE_TOKEN=`), and the `<port>.lock`.
-Any process running as the same user can read them.
-
-With the token, such a process can:
-
-| Call | Effect |
+| File | Contents |
 | --- | --- |
-| `POST /mcp` `get_current_selection` | Read the text currently selected in the editor |
-| `POST /mcp` `get_open_files` | Read the list of open files |
-| `POST /mcp` `get_environment` | Read the solution path and process id |
-| `POST /permission` | Make a diff window appear |
+| `vs-bridge\<port>.lock` | Port, token, VS process ID and workspace paths |
+| `vs-bridge\start-<pid>.cmd` | Launch commands and bridge credentials passed to DSH through environment variables |
+| `vs-bridge\dsh-patch.yml` | A mount for the plugin entry file |
+| `dsh-plugin\index.js` and `package.json` | Executable plugin code and metadata extracted from the VSIX |
+| `vs-extension.log` | Startup and error details, paths, review decisions, rejection reasons, tool counts and timings |
 
-**None of these write a file.** `/permission` receives a proposal and *returns a verdict*; the
-writing is done by the gate plugin inside the harness, on behalf of the tool call that asked.
-A caller who posts a proposal learns only whether the user accepted — it has no way to apply
-that verdict to anything.
+Treat lock files, launchers and inherited environment variables as sensitive. Other processes
+running under your account may read them or modify the plugin that runs inside DSH.
+On shutdown the extension attempts to remove its lock and launcher. A crash can leave files
+behind. Avoid sharing the directory, terminal environment or unredacted logs.
 
-So the exposure is: a same-user process can read what you have selected, and can put a dialog
-on your screen. It cannot edit your files this way, and it already could by direct means.
+**Start session** starts a separate DSH Web server on loopback using an automatically
+assigned port. Keep its terminal open while working and press Ctrl+C to stop it.
+**Start TUI session** uses the optional TUI launcher. Neither menu command changes the
+DSH profile or its approval and sandbox policies. The optional `dsh plugin add` route
+explicitly installs a dependency into the selected DSH profile.
 
-### The plugin file is user-writable
+## What an authenticated client can access
 
-`%LOCALAPPDATA%\DeepSeekHarness\dsh-plugin\index.js` is replaced on every Visual Studio start
-from the copy embedded in the VSIX. Between starts it is an ordinary file, and a same-user
-process could modify it — and the plugin runs in-process inside DeepSeek Harness.
+- `/health` reports the listener's status and port.
+- `/mcp` provides [seven read-only tools](README.md#seven-read-only-mcp-tools). They can
+  expose file paths, unsaved selected text or the caret line, solution and project metadata,
+  reference names, and diagnostic messages. Roslyn searches can also reveal symbol
+  signatures and usage locations from unsaved edits and linked documents outside
+  the solution directory. An authenticated client can query the VS
+  instance even if its own working directory differs. DSH may include tool results and
+  rejection reasons in session history and send them to its configured model provider.
+- `/permission` can display a proposed diff and return a verdict. The bridge compares the
+  caller-supplied session directory with its workspace for routing. That check does not
+  establish that the target file is inside the workspace. The DSH tool performs the actual
+  edit after the remaining checks pass.
 
-This is not defended against, deliberately. A process that can rewrite that file can also
-rewrite your shell profile, the globally installed `dsh` package, or any other file you own.
-A hash check would raise the cost of one path among many while adding a failure mode where a
-mismatch silently disables the gate. The honest statement is that the extension inherits the
-integrity of your user account, like every other per-user tool.
+## Review limits
 
-## What the extension will not do
+The [gate plugin](packages/dsh-plugin-vs-gate/lib/index.js) reads the target from disk
+before the tool body applies its filesystem policy. It can therefore read a path that DSH
+would later refuse to modify. A diff reflects the disk snapshot, which may differ from an
+unsaved editor buffer or a subsequent file revision. The plugin sends the current and
+proposed contents to the local VS bridge.
+[VsDiffPresenter](src/DeepSeekHarness.VS/VsDiffPresenter.cs) stages both sides under
+`%TEMP%\DeepSeekHarness\proposed\` and attempts to delete them after review. Temporary
+files may remain after a crash or a failed deletion.
 
-- **It does not modify your DeepSeek Harness profile.** The plugin lives under
-  `%LOCALAPPDATA%\DeepSeekHarness\` and is mounted by a patch file passed on the command
-  line. Your profile's dependencies, approval policy and sandbox policy are untouched.
-- **It does not change your approval policy.** An earlier version forced
-  `policy: never`, which silently disabled a protection the user had enabled. The plugin
-  returns a decision from the harness's own waterfall instead and never touches that policy.
-- **It runs no shell commands.** The only process it starts is the terminal the user asked
-  for, running the generated `start.cmd`, which invokes `dsh-tui` with the patch.
-- **It does not write into your repository.** The plugin and patch live under the user
-  profile; the diff's left-hand side is staged in the temp directory, not at the target path.
-- **It does not send anything off the machine.** The plugin posts to `127.0.0.1`.
-- **Its log does not contain file contents.** `vs-extension.log` records paths, decisions and
-  errors, never the bytes being reviewed.
+VS acceptance continues through DSH's other checks. A rejection stops that call.
+If an explicitly selected bridge is unavailable or returns an invalid response, the
+plugin requests DSH approval. DSH can deny the request without displaying a prompt.
+A workspace mismatch, or an unreachable bridge discovered solely through lock files,
+leaves ordinary DSH policy in charge. See the [protocol](docs/protocol.md).
 
-## What the gate plugin reads
-
-The plugin reads the target file to build the left-hand side of the diff, and it does so
-before the harness's own sandbox decision is applied — `tools/pre-execute` runs ahead of the
-tool body, where the filesystem policy lives. A file the harness would refuse to *write* can
-therefore still be read by the plugin and shown to you.
-
-The content goes to the local bridge, into a temporary file that is deleted when the diff
-closes, and onto your screen. It is not stored, logged or transmitted. The model could read
-the same file with the harness's own `read` tool, subject to the same policy that governs
-everything else — so this is a wider read than the write policy implies, not a way around it.
-
-If you want the gate to stay inside the workspace, the place to enforce it is the plugin's
-`review` function: it already has the path and the session's working directory.
+Extra checks for shell writes and previously unseen file tools apply only with an
+explicit bridge. They use heuristics, and a new tool's warning applies only on first use
+per name and session. Commands, scripts and other tools can change files without a VS diff.
+Check review with a disposable edit before relying on it. A running bridge alone cannot
+confirm that a particular DSH process loaded the plugin.
 
 ## Reporting
 
-Open an issue. There is no bug bounty and no security contact; this is a small extension
-whose threat model is stated above, and a report that shows one of these claims to be false
-is more useful than one that lists a category.
+For a reproducible issue, include the VS, extension and DSH versions, launch method,
+expected behavior and a minimal example using synthetic files. Remove tokens, personal
+paths, source text and other sensitive data before submitting a public report.

@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.2.4 (local preview)
+
+- Added two read-only Roslyn tools for the current C# and Visual Basic workspace.
+  `find_symbols` looks up declarations by short name and reports signatures and source
+  locations. `find_references` resolves the symbol at a given position so callers can
+  follow a specific overload. Both reports include warnings and a truncation flag.
+- Fixed MCP tool dispatch when a nested argument named `name` precedes the tool name.
+  String and integer arguments are checked before conversion to tool inputs.
+
+## 0.2.3 (local preview)
+
+- **Start session** and the editor shortcut now launch DSH Web. **Start TUI session**
+  keeps the optional terminal UI available. Each VS process gets its own launcher.
+- One x64 VSIX targets VS 2022 17.14 and VS 2026 18.10 through 18.x. It uses .NET
+  Framework 4.8 and compiles against VS 17.14 references. VS 18.0–18.9 are excluded.
+- **Two new read-only tools** report solution details (`get_solution_info`) and the
+  filtered Error List (`get_errors`). Status shows per-instance tool counts. The log
+  records tool timings.
+- Fixed missing entries in `get_open_files` when VS returns fewer than 16 documents in a batch.
+- **Review preserves DSH permissions.** Accept continues through downstream checks.
+  A workspace mismatch returns control to DSH. A failed diff or invalid bridge reply
+  requests DSH approval in sessions launched from VS.
+- **Extra approval checks** flag common shell writes and the first use of a likely new
+  file tool per session when a bridge is explicitly selected. These checks are heuristic.
+- The gate resolves relative edits against the session directory, handles literal
+  replacement text and trailing empty lines, and avoids duplicate reviews when mounted
+  twice.
+
 ## 0.2.2
 
 The plugin now gives the agent the Visual Studio tools, not just the diff gate.

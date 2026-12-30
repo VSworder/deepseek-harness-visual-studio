@@ -31,7 +31,9 @@ namespace DeepSeekHarness.Setup
                 // replaced, nothing outside this extension has to be present for the gate to
                 // exist. The check is now "did our own file land on disk", which is the
                 // failure that has actually been observed.
-                PluginInstalled = IsUsableFile(BridgeInstaller.PluginEntryPath),
+                PluginInstalled = IsUsableFile(BridgeInstaller.PluginEntryPath) &&
+                                  IsUsableFile(BridgeInstaller.HookPatchPath) &&
+                                  IsUsableFile(BridgeInstaller.StartScriptPath),
                 TuiCommandFound = DshLocator.FindTuiCommand() != null,
                 DshCommandFound = DshLocator.FindDshCommand() != null
             };
@@ -64,7 +66,7 @@ namespace DeepSeekHarness.Setup
         /// <summary>Module the patch mounts.</summary>
         public string PluginEntryPath { get; set; }
 
-        /// <summary>Patch passed to <c>dsh-tui --patch</c> when a session starts.</summary>
+        /// <summary>Patch passed to DSH with <c>--patch</c> when a session starts.</summary>
         public string PatchPath { get; set; }
 
         /// <summary>False when the gate plugin could not be written.</summary>
@@ -79,7 +81,7 @@ namespace DeepSeekHarness.Setup
         /// <summary>False when <c>dsh</c> itself was not found.</summary>
         public bool DshCommandFound { get; set; }
 
-        /// <summary>True when a session can be started with the gate attached.</summary>
-        public bool CanStartSession => PluginInstalled && TuiCommandFound;
+        public bool CanStartSession => PluginInstalled && DshCommandFound;
+        public bool CanStartTuiSession => PluginInstalled && TuiCommandFound;
     }
 }

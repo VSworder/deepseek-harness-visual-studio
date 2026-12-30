@@ -8,9 +8,8 @@ namespace DeepSeekHarness.Bridge
     /// One piece of Visual Studio state exposed to the agent as an MCP tool.
     /// </summary>
     /// <remarks>
-    /// Implementations run on the Visual Studio UI thread: the endpoint marshals before
-    /// invoking them, so an implementation can touch editors, the solution and the
-    /// difference service without doing its own switching.
+    /// The host chooses the thread for each tool. Tools that perform background
+    /// work must switch to the IDE thread before accessing COM services.
     /// </remarks>
     public interface IIdeTool
     {

@@ -40,6 +40,7 @@ namespace DeepSeekHarness.VS
         private const int CmdStatus = 0x0102;
         private const int CmdOpenLog = 0x0103;
         private const int CmdRemove = 0x0104;
+        private const int CmdStartTui = 0x0105;
 
         private static readonly string LogPath =
             Path.Combine(BridgeInstaller.RootDirectory, "vs-extension.log");
@@ -80,7 +81,7 @@ namespace DeepSeekHarness.VS
             Log("starting");
 
             // Drop lock files left behind by a crashed Visual Studio before publishing ours.
-            BridgeLock.ReapStale(BridgeLock.DefaultDirectory);
+            BridgeLock.ReapStale(BridgeInstaller.HookDirectory);
 
             _matcher = new PathWorkspaceMatcher(GetWorkspaceFolders());
 
@@ -97,16 +98,14 @@ namespace DeepSeekHarness.VS
                 Pid = System.Diagnostics.Process.GetCurrentProcess().Id,
                 WorkspaceFolders = new List<string>(_matcher.WorkspaceFolders)
             };
-            _lock.WriteTo(BridgeLock.DefaultDirectory);
-            Log("lock written: " + BridgeLock.PathFor(BridgeLock.DefaultDirectory, _server.Port));
+            _lock.WriteTo(BridgeInstaller.HookDirectory);
+            Log("lock written: " + BridgeLock.PathFor(BridgeInstaller.HookDirectory, _server.Port));
 
             InstallBridge();
         }
 
         /// <summary>
-        /// Writes the hook, its DSH config, the DSH profile and the profile patch, so a
-        /// session started from Visual Studio has the gate active without the user
-        /// configuring anything.
+        /// Prepares the per-instance launcher, plugin and additive patch.
         /// </summary>
         private void InstallBridge()
         {
@@ -118,24 +117,10 @@ namespace DeepSeekHarness.VS
                 Log("gate plugin  : " + _install.PluginEntryPath);
                 Log("bridge patch : " + _install.PatchPath);
 
-                if (!_install.DshCommandFound)
-                    Log("WARNING: dsh was not found on PATH; the extension cannot start a session.");
-
-                // Positive evidence only. The failure this replaces was invisible: the session
-                // started, the gate was not mounted, and edits were written without asking
-                // while every log line looked healthy. Same reasoning as before, one check
-                // instead of two, because the plugin now ships inside the VSIX rather than
-                // being borrowed from the dsh installation.
                 if (!_install.PluginInstalled)
-                    Log("GATE OFF: the gate plugin was not written to disk");
-
-                if (!_install.TuiCommandFound)
-                    Log("GATE OFF: dsh-tui was not found; install it with: " +
-                        "npm install -g @deepseek-harness-tui/dsh-tui");
-
-                Log(_install.CanStartSession
-                    ? "ready: a gated session can be started"
-                    : "NOT READY: starting a session would run without the diff gate");
+                    Log("WARNING: generated plugin, patch or launcher is missing.");
+                Log("DSH Web launcher: " + (_install.CanStartSession ? "available" : "unavailable") +
+                    ", optional TUI: " + (_install.CanStartTuiSession ? "available" : "unavailable"));
             }
             catch (Exception ex)
             {
@@ -143,11 +128,6 @@ namespace DeepSeekHarness.VS
             }
         }
 
-        /// <summary>
-        /// Creates the profile's node_modules by delegating to the dsh launcher, which
-        /// already owns profile package management. Runs off the UI thread because a cold
-        /// install downloads packages.
-        /// </summary>
         /// <summary>
         /// The Visual Studio state exposed to the agent. Built per request so tools reflect
         /// the solution that is open now.
@@ -158,38 +138,38 @@ namespace DeepSeekHarness.VS
             {
                 new EnvironmentTool(this, _matcher),
                 new SelectionTool(this),
-                new OpenFilesTool(this)
+                new OpenFilesTool(this),
+                new SolutionInfoTool(this),
+                new ErrorListTool(this),
+                new SearchTool(this, references: false, shutdown: DisposalToken),
+                new SearchTool(this, references: true, shutdown: DisposalToken)
             };
         }
 
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> _toolCalls =
+            new System.Collections.Concurrent.ConcurrentDictionary<string, int>(StringComparer.Ordinal);
+
         /// <summary>
-        /// Runs one tool on the UI thread. The MCP endpoint is reached over HTTP from the
-        /// agent's process, so without this every tool would touch editor state off-thread.
+        /// Most tools read COM state on the UI thread. Search starts on the HTTP
+        /// worker and requests the UI thread only to obtain a workspace snapshot.
         /// </summary>
         private string InvokeIdeTool(IIdeTool tool, System.Collections.Generic.IReadOnlyDictionary<string, string> arguments)
         {
-            string result = null;
-            Exception failure = null;
-
-            // The MCP endpoint is reached over HTTP from the agent's process, so the call
-            // arrives on a thread-pool thread; every IDE tool needs the UI thread.
-            var joinable = JoinableTaskFactory.RunAsync(async delegate
-            {
-                await JoinableTaskFactory.SwitchToMainThreadAsync();
-                result = tool.Invoke(arguments);
-            });
-
+            var count = _toolCalls.AddOrUpdate(tool.Name, 1, (_, previous) => previous + 1);
+            var timer = System.Diagnostics.Stopwatch.StartNew();
             try
             {
-                joinable.Join();
+                if (tool is SearchTool) return tool.Invoke(arguments);
+                return JoinableTaskFactory.Run(async () =>
+                {
+                    await JoinableTaskFactory.SwitchToMainThreadAsync();
+                    return tool.Invoke(arguments);
+                });
             }
-            catch (Exception ex)
+            finally
             {
-                failure = ex;
+                Log("mcp: " + tool.Name + " call " + count + " took " + timer.ElapsedMilliseconds + " ms");
             }
-
-            if (failure != null) throw failure;
-            return result;
         }
         /// <summary>
         /// Reads the gate plugin embedded in this assembly, so the plugin version always
@@ -256,8 +236,8 @@ namespace DeepSeekHarness.VS
         /// listeners intercept the same call and both post it here. Without this the reviewer
         /// would be shown two diffs for one edit and the second verdict would be discarded.
         /// </remarks>
-        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, Task<PermissionDecision>> _reviewsInFlight =
-            new System.Collections.Concurrent.ConcurrentDictionary<string, Task<PermissionDecision>>(StringComparer.Ordinal);
+        private readonly Dictionary<string, Task<PermissionDecision>> _reviewsInFlight =
+            new Dictionary<string, Task<PermissionDecision>>(StringComparer.Ordinal);
 
         private Task<PermissionDecision> OnPermissionRequestedAsync(PermissionRequest request)
         {
@@ -266,15 +246,19 @@ namespace DeepSeekHarness.VS
             // same one would silently drop real reviews.
             if (string.IsNullOrEmpty(request.CallId)) return PresentAndWaitAsync(request);
 
-            // GetOrAdd, not TryAdd: a racing second request must join the first review rather
-            // than starting its own.
-            var shared = _reviewsInFlight.GetOrAdd(request.CallId, _ => PresentAndWaitAsync(request));
-
-            // Drop the entry once it settles, so a later call that happens to reuse the id
-            // (a new session, a restarted harness) is reviewed on its own merits.
-            shared.ContinueWith(
-                _ => { Task<PermissionDecision> removed; _reviewsInFlight.TryRemove(request.CallId, out removed); },
-                TaskScheduler.Default);
+            // GetOrAdd can execute a value factory twice. Start a single UI
+            // review for this id, and only schedule removal for its owner.
+            Task<PermissionDecision> shared;
+            lock (_reviewsInFlight)
+            {
+                if (_reviewsInFlight.TryGetValue(request.CallId, out shared)) return shared;
+                shared = PresentAndWaitAsync(request);
+                _reviewsInFlight.Add(request.CallId, shared);
+            }
+            shared.ContinueWith(_ =>
+            {
+                lock (_reviewsInFlight) _reviewsInFlight.Remove(request.CallId);
+            }, TaskScheduler.Default);
 
             return shared;
         }
@@ -328,38 +312,39 @@ namespace DeepSeekHarness.VS
         }
 
         /// <summary>
-        /// Starts a DeepSeek Harness session in a Visual Studio terminal tab. Called from
-        /// the toolbar command the package registers.
+        /// Launch DSH with the current VS instance selected explicitly.
         /// </summary>
-        internal async Task LaunchSessionAsync()
+        internal async Task LaunchSessionAsync(bool tui = false)
         {
             try
             {
                 await JoinableTaskFactory.SwitchToMainThreadAsync();
-
-                // Never start a session that would run ungated: it would look healthy while
-                // every write went straight to disk.
-                if (_install == null || !_install.CanStartSession)
+                if (_server == null || _install == null || !File.Exists(BridgeInstaller.StartScriptPath) ||
+                    !File.Exists(BridgeInstaller.PluginEntryPath) || !File.Exists(BridgeInstaller.HookPatchPath))
                 {
-                    ShowGateUnavailable(_install == null
-                        ? "the bridge was not installed"
-                        : DescribeMissingPieces());
+                    ShowGateUnavailable("The bridge or its generated files are missing. Restart Visual Studio.");
+                    return;
+                }
+                if (tui ? !_install.CanStartTuiSession : !_install.CanStartSession)
+                {
+                    ShowGateUnavailable(tui
+                        ? "Optional dsh-tui launcher unavailable. Use Start session for DSH Web."
+                        : "DSH Web requires dsh.cmd on PATH. Restart Visual Studio after installing DSH.");
                     return;
                 }
 
-                string workingDirectory = null;
-                foreach (var folder in GetWorkspaceFolders()) { workingDirectory = folder; break; }
-
-                var launcher = new VsTerminalLauncher(this, Log);
-                var id = await launcher.LaunchAsync(workingDirectory ?? Directory.GetCurrentDirectory(),
-                                                   CancellationToken.None);
-
-                if (id == null)
-                    Log("session launch failed; see the messages above");
+                string directory = null;
+                foreach (var folder in GetWorkspaceFolders()) { directory = folder; break; }
+                if (string.IsNullOrEmpty(directory) || !_matcher.Owns(directory))
+                {
+                    ShowGateUnavailable("The active solution does not match the bridge. Reopen it in a new Visual Studio instance.");
+                    return;
+                }
+                await new VsTerminalLauncher(this, Log).LaunchAsync(directory, tui, CancellationToken.None);
             }
             catch (Exception ex)
             {
-                Log("session launch threw: " + ex);
+                ShowGateUnavailable(ex.GetBaseException().Message);
             }
         }
 
@@ -388,6 +373,10 @@ namespace DeepSeekHarness.VS
             menuCommandService.AddCommand(new MenuCommand(
                 (_, __) => _ = LaunchSessionAsync(),
                 new CommandID(commandSet, CmdStartSessionContext)));
+
+            menuCommandService.AddCommand(new MenuCommand(
+                (_, __) => _ = LaunchSessionAsync(true),
+                new CommandID(commandSet, CmdStartTui)));
 
             menuCommandService.AddCommand(new MenuCommand(
                 (_, __) => ShowStatus(),
@@ -442,7 +431,9 @@ namespace DeepSeekHarness.VS
 
                 // The bridge is writing a lock file into this tree, so stop it first.
                 try { _server?.Dispose(); } catch { }
-                try { _lock?.Delete(BridgeLock.DefaultDirectory); } catch { }
+                try { _lock?.Delete(BridgeInstaller.HookDirectory); } catch { }
+                _server = null;
+                _install = null;
 
                 System.IO.Directory.Delete(root, true);
                 Log("removed " + root);
@@ -469,7 +460,7 @@ namespace DeepSeekHarness.VS
             try
             {
                 var reporter = new StatusReporter(Log);
-                var report = reporter.BuildReport();
+                var report = reporter.BuildReport(_server?.Port, _install, _toolCalls);
                 reporter.LogReport(report);
                 StatusWindow.Show(report);
             }
@@ -497,30 +488,6 @@ namespace DeepSeekHarness.VS
                 Log("could not open the log: " + ex);
             }
         }
-        /// <summary>
-        /// Tells the user, in the IDE, that the gate could not be turned on. Silence here
-        /// would be the worst outcome: the session would look healthy while every write
-        /// went straight to disk.
-        /// </summary>
-        /// <summary>
-        /// Explains, in the terms the user can act on, which piece is missing.
-        /// </summary>
-        private string DescribeMissingPieces()
-        {
-            var parts = new System.Collections.Generic.List<string>();
-
-            if (!_install.PluginInstalled)
-                parts.Add("the gate plugin was not written to disk " +
-                          "(" + BridgeInstaller.PluginEntryPath + ")");
-
-            if (!_install.TuiCommandFound)
-                parts.Add("dsh-tui was not found on PATH " +
-                          "(install it: npm install -g @deepseek-harness-tui/dsh-tui)");
-
-            if (parts.Count == 0) parts.Add("the bridge is not ready");
-
-            return string.Join("\n  - ", parts.ToArray());
-        }
         private void ShowGateUnavailable(string reason)
         {
             Log("REFUSING TO START: " + reason);
@@ -529,11 +496,7 @@ namespace DeepSeekHarness.VS
             {
                 VsShellUtilities.ShowMessageBox(
                     this,
-                    "DeepSeek Harness could not start a session because its profile is not ready.\n\n" +
-                    reason + "\n\n" +
-                    "The extension installs the profile automatically. If this is the first run, " +
-                    "check that the machine can reach the npm registry, or run this by hand to see the error:\n\n" +
-                    "    dsh-tui --patch \"" + BridgeInstaller.HookPatchPath + "\"\n\n" +
+                    "DeepSeek Harness could not start a session.\n\n" + reason + "\n\n" +
                     "Log: " + LogPath,
                     "DeepSeek Harness",
                     OLEMSGICON.OLEMSGICON_WARNING,
@@ -624,8 +587,9 @@ namespace DeepSeekHarness.VS
         {
             if (disposing)
             {
-                try { _lock?.Delete(BridgeLock.DefaultDirectory); } catch { }
-                try { _server?.Dispose(); } catch { }
+                try { _lock?.Delete(BridgeInstaller.HookDirectory); } catch (Exception ex) { Log(ex.Message); }
+                try { File.Delete(BridgeInstaller.StartScriptPath); } catch (Exception ex) { Log(ex.Message); }
+                try { _server?.Dispose(); } catch (Exception ex) { Log(ex.Message); }
                 Log("bridge stopped");
             }
 

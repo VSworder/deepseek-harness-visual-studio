@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Text;
 
 namespace DeepSeekHarness.Setup
@@ -14,22 +15,34 @@ namespace DeepSeekHarness.Setup
     /// repository that happened to be called <c>Move&amp;Jump</c>:
     ///
     /// 1. DSH runs command hooks through Git Bash on Windows, and <c>&amp;</c> in a path is a
-    ///    command separator 閳?a hook installed inside the user's repository would silently
+    ///    command separator. A hook installed inside the user's repository would silently
     ///    never run. Installing under the user profile avoids every such character, and it
     ///    also means the extension can refresh the hook on update without touching the
     ///    user's project.
-    /// 2. Nothing here creates a DSH profile. The extension attaches to whatever profile the
-    ///    user already runs by handing <c>dsh-tui --patch</c> a patch file, because
-    ///    <c>dsh-tui</c> documents that DSH options are forwarded. That is one argument
-    ///    instead of a profile to provision, a package install to supervise, and an app name
-    ///    to guess.
+    /// 2. DSH Web and the optional TUI accept the same per-session patch. Neither
+    ///    requires the extension to write to the user's DSH profile.
     /// </remarks>
     public static class BridgeInstaller
     {
         /// <summary>Root for everything this extension writes outside its own install folder.</summary>
-        public static string RootDirectory =>
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                         "DeepSeekHarness");
+        public static string RootDirectory { get; } = GetRuntimeRoot();
+
+        private static string GetRuntimeRoot()
+        {
+            // An experimental VS instance must never overwrite the daily
+            // extension's plugin, launcher or lock, even with both hosts open.
+            var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            var args = Environment.GetCommandLineArgs();
+            for (int i = 1; i + 1 < args.Length; ++i)
+            {
+                if (!args[i].Equals("/RootSuffix", StringComparison.OrdinalIgnoreCase)) continue;
+                var suffix = args[i + 1];
+                if (string.IsNullOrEmpty(suffix) || !suffix.All(char.IsLetterOrDigit))
+                    throw new InvalidOperationException("Invalid experimental Visual Studio suffix.");
+                return Path.Combine(local, "DeepSeekHarness." + suffix);
+            }
+            return Path.Combine(local, "DeepSeekHarness");
+        }
 
         /// <summary>Where the launch script, the patch and the plugin live.</summary>
         public static string HookDirectory => Path.Combine(RootDirectory, "vs-bridge");
@@ -55,26 +68,17 @@ namespace DeepSeekHarness.Setup
         public static string PluginEntryPath => Path.Combine(PluginDirectory, "index.js");
 
         /// <summary>
-        /// Patch file handed to <c>dsh-tui --patch</c>. It mounts the hook bridge onto the
+        /// Patch file handed to DSH with <c>--patch</c>. It mounts the hook bridge onto the
         /// profile the user already runs.
         /// </summary>
         public static string HookPatchPath => Path.Combine(HookDirectory, "dsh-patch.yml");
 
-        /// <summary>
-        /// Launcher script the terminal actually runs. It lives under the user profile, so
-        /// its path contains no spaces and no '&' 鈥?which is what lets the terminal be given
-        /// a single, quoting-free argument.
-        /// </summary>
-        public static string StartScriptPath => Path.Combine(HookDirectory, "start.cmd");
+        // Each VS process has its own endpoint. A shared start.cmd can be
+        // overwritten by the last VS instance to open a solution.
+        public static string StartScriptPath => Path.Combine(HookDirectory,
+            "start-" + System.Diagnostics.Process.GetCurrentProcess().Id + ".cmd");
 
-        /// <summary>
-        /// Writes the hook script, its settings and the patch. Idempotent: safe on every
-        /// Visual Studio start, and it refreshes the hook after an update.
-        /// </summary>
-        /// <summary>
-        /// Writes the plugin, the patch and the launcher. Idempotent: safe on every Visual
-        /// Studio start, and it refreshes the plugin after an update.
-        /// </summary>
+        /// <summary>Writes the plugin, patch and per-instance launcher.</summary>
         /// <param name="pluginSource">Contents of the gate plugin's module, embedded in the VSIX.</param>
         /// <param name="pluginManifest">Contents of the plugin's <c>package.json</c>.</param>
         /// <param name="bridgePort">Port the bridge is listening on, or 0 when unknown.</param>
@@ -92,7 +96,7 @@ namespace DeepSeekHarness.Setup
             File.WriteAllText(PluginEntryPath, pluginSource, Utf8NoBom);
             File.WriteAllText(PluginManifestPath, string.IsNullOrWhiteSpace(pluginManifest) ? BuildPluginManifest() : pluginManifest, Utf8NoBom);
             File.WriteAllText(HookPatchPath, BuildPatch(bridgePort, bridgeToken), Utf8NoBom);
-            File.WriteAllText(StartScriptPath, BuildStartScript(bridgePort, bridgeToken), Ascii);
+            File.WriteAllText(StartScriptPath, BuildStartScript(bridgePort, bridgeToken), Utf8NoBom);
 
             // Remove what the previous design installed. Leaving a PowerShell hook behind
             // would keep a file the harness could still be told to execute, and the user has
@@ -116,7 +120,7 @@ namespace DeepSeekHarness.Setup
         {
             return "{\n" +
                    "  \"name\": \"@deepseek-harness-vs/dsh-plugin-vs-gate\",\n" +
-                   "  \"version\": \"0.1.0\",\n" +
+                   "  \"version\": \"0.2.4\",\n" +
                    "  \"private\": true,\n" +
                    "  \"type\": \"module\",\n" +
                    "  \"main\": \"index.js\",\n" +
@@ -126,95 +130,60 @@ namespace DeepSeekHarness.Setup
 
         private static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(false);
 
-        /// <summary>
-        /// ASCII, no BOM. cmd.exe treats a UTF-8 BOM as characters on the first line, which
-        /// would make the script fail on a machine whose paths are all ASCII anyway.
-        /// </summary>
-        private static readonly UTF8Encoding Ascii = new UTF8Encoding(false);
-
-        /// <summary>
-        /// The script the terminal runs. Three things it must get right:
-        ///
-        /// 1. <c>dsh-tui</c> is a batch launcher, so it needs a shell 鈥?running it from inside
-        ///    another script is what makes that unambiguous.
-        /// 2. The bridge patch is attached with <c>--patch</c>, which <c>dsh-tui</c> documents
-        ///    as forwarded to DSH, so the session is exactly the one the user would get by
-        ///    typing the command.
-        /// 3. The bridge's address travels in the environment. The plugin runs inside the
-        ///    session and cannot discover a lock file the way an out-of-process hook could;
-        ///    handing it the port and token here is also the only place they are known to
-        ///    match this Visual Studio instance.
-        /// </summary>
-        internal static string BuildStartScript(int bridgePort = 0, string bridgeToken = null)
+        internal static string BuildStartScript(int bridgePort, string bridgeToken)
         {
-            var tui = DshLocator.FindTuiCommand();
-            var patch = HookPatchPath;
+            return BuildStartScript(bridgePort, bridgeToken, DshLocator.FindDshCommand(),
+                                    DshLocator.FindTuiCommand(), HookPatchPath);
+        }
 
+        // Web is supplied by dsh itself. Both entry points use the same patch
+        // and pass the active bridge explicitly, even with multiple VS windows.
+        internal static string BuildStartScript(int port, string token, string dsh, string tui, string patch)
+        {
+            if (port < 1 || port > 65535 || string.IsNullOrWhiteSpace(token))
+                throw new InvalidOperationException("Cannot launch a session without an active bridge.");
+
+            string Escape(string path) => path.Replace("%", "%%");
             var lines = new List<string>
             {
                 "@echo off",
-                "rem Generated by DeepSeek Harness for Visual Studio. Do not edit by hand.",
-                "rem Started in a Visual Studio terminal tab; the bridge patch arms the diff gate.",
+                "setlocal DisableDelayedExpansion",
+                "chcp 65001 >nul",
                 "title DeepSeek Harness",
-                "echo DeepSeek Harness - starting a gated session...",
-                "echo."
+                "set \"DSH_VS_PATCH=" + Escape(patch) + "\"",
+                "set \"DSH_VS_BRIDGE_PORT=" + port + "\"",
+                "set \"DSH_VS_BRIDGE_TOKEN=" + token + "\"",
+                "if not exist \"%DSH_VS_PATCH%\" goto missing",
+                "if /i \"%~1\"==\"tui\" goto tui",
+                "echo Starting DeepSeek Harness Web. Keep this terminal open. Press Ctrl+C to stop.",
+                dsh == null ? "echo ERROR: dsh was not found. & exit /b 1"
+                            : "\"" + Escape(dsh) + "\" --profile web --patch \"%DSH_VS_PATCH%\" --host 127.0.0.1 --port 0",
+                "exit /b %errorlevel%",
+                ":tui",
+                tui == null ? "echo ERROR: dsh-tui was not found. & exit /b 1"
+                            : "\"" + Escape(tui) + "\" --patch \"%DSH_VS_PATCH%\"",
+                "exit /b %errorlevel%",
+                ":missing",
+                "echo ERROR: Missing bridge patch. Restart Visual Studio.",
+                "exit /b 1"
             };
-
-            if (tui == null)
-            {
-                lines.Add("echo ERROR: dsh-tui was not found on PATH.");
-                lines.Add("echo Install it with:  npm install -g @deepseek-harness-tui/dsh-tui");
-            }
-            else
-            {
-                lines.Add("set \"DSH_VS_PATCH=" + patch + "\"");
-                if (bridgePort > 0 && !string.IsNullOrEmpty(bridgeToken))
-                {
-                    lines.Add("set \"DSH_VS_BRIDGE_PORT=" + bridgePort + "\"");
-                    lines.Add("set \"DSH_VS_BRIDGE_TOKEN=" + bridgeToken + "\"");
-                }
-                lines.Add("\"" + tui + "\" --patch \"%DSH_VS_PATCH%\"");
-            }
-
-            // Keep the tab open so a failure is readable instead of a vanishing window.
-            lines.Add("echo.");
-            lines.Add("echo Session ended. Press any key to close this tab.");
-            lines.Add("pause >nul");
-
             return string.Join("\r\n", lines.ToArray()) + "\r\n";
         }
 
-        /// <summary>
-        /// The patch that mounts the hook bridge. The bridge is addressed by absolute
-        /// <c>file:///</c> URL because it ships inside the user's global <c>dsh</c>
-        /// installation and the user's profile does not declare it as a dependency.
-        /// </summary>
         internal static string BuildPatch(int bridgePort = 0, string bridgeToken = null)
         {
-            // Each section contributes at most one patch entry, or nothing. Concatenating a
-            // section that emitted its own empty document (`[]`) with one that emits a block
-            // sequence produced two root nodes, and DSH refuses to parse that at all - so a
-            // machine missing the hook package lost the MCP registration too, instead of
-            // degrading to "the gate is off".
-            var sections = new List<string>();
+            // The plugin itself mounts the MCP client. Never write an empty
+            // patch that makes a session look ready without loading the gate.
             var gate = BuildPluginSection();
-            if (gate != null) sections.Add(gate);
-            // The MCP client that carries the Visual Studio tools is mounted by the gate plugin
-            // itself, not from this patch. It used to be an entry here, which meant a session
-            // started any other way - the package installed with `dsh plugin add`, or somebody
-            // passing this patch to `--patch` by hand - got the diff gate and none of the tools.
-            // One mount site also means there is no way to end up with every tool registered
-            // twice when both routes are in play.
-
-            if (sections.Count == 0) return Header() + "\n[]\n";
-            return Header() + "\n" + string.Join("\n", sections.ToArray());
+            if (gate == null) throw new InvalidOperationException("Cannot mount the VS gate plugin.");
+            return Header() + "\n" + gate;
         }
 
         private static string Header()
         {
             return "# Generated by DeepSeek Harness for Visual Studio. Do not edit by hand:\n" +
                    "# the extension rewrites this file on every Visual Studio start.\n" +
-                   "# Passed to dsh-tui with --patch when the extension starts a session.\n";
+                   "# Passed to DSH with --patch when the extension starts a session.\n";
         }
 
         /// <summary>

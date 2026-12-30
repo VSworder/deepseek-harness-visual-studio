@@ -98,11 +98,9 @@ namespace DeepSeekHarness.VS
                     if (frame == null)
                         return DiffOutcome.CouldNotPresent("diff window was not created");
 
-                    try { frame.Show(); }
-                    catch (Exception ex) { _log("diff frame Show failed: " + ex); }
-
                     try
                     {
+                        Microsoft.VisualStudio.ErrorHandler.ThrowOnFailure(frame.Show());
                         var decision = await DecisionDialog.ShowAsync(filePath).ConfigureAwait(true);
                         return decision;
                     }

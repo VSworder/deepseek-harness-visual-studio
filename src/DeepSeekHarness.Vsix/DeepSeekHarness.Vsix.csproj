@@ -8,7 +8,7 @@
     creation instead of hand-feeding the packager.
   -->
   <PropertyGroup>
-    <TargetFramework>net472</TargetFramework>
+    <TargetFramework>net48</TargetFramework>
     <Nullable>disable</Nullable>
     <LangVersion>latest</LangVersion>
 

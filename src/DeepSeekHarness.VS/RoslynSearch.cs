@@ -1,0 +1,163 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.FindSymbols;
+using Microsoft.VisualStudio.ComponentModelHost;
+using Microsoft.VisualStudio.LanguageServices;
+using Microsoft.VisualStudio.Shell;
+using Microsoft.VisualStudio.Threading;
+
+namespace DeepSeekHarness.VS
+{
+    internal static class RoslynSearch
+    {
+        public static async Task<string> RunAsync(IServiceProvider services, bool references,
+            IReadOnlyDictionary<string, string> arguments, CancellationToken token)
+        {
+            var query = SearchQuery.Parse(references, arguments);
+            await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync(token);
+            var model = services.GetService(typeof(SComponentModel)) as IComponentModel;
+            var workspace = model?.GetService<VisualStudioWorkspace>();
+            if (workspace == null)
+                throw new InvalidOperationException("The Visual Studio Roslyn workspace is unavailable.");
+
+            // Use one immutable snapshot, including any unsaved editor buffers.
+            var solution = workspace.CurrentSolution;
+            await TaskScheduler.Default;
+            return await SearchAsync(solution, references, query, token).ConfigureAwait(false);
+        }
+
+        internal static async Task<string> SearchAsync(Solution solution, bool references,
+            SearchQuery query, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            if (string.IsNullOrWhiteSpace(solution?.FilePath))
+                throw new InvalidOperationException("Open a saved solution in Visual Studio before searching.");
+
+            var projects = solution.Projects.Where(p => Supported(p) &&
+                (query.Project == null || p.Name == query.Project)).ToArray();
+            if (projects.Length == 0)
+                throw new InvalidOperationException(query.Project == null
+                    ? "No C# or Visual Basic projects are loaded in the current solution."
+                    : "No loaded C# or Visual Basic project has the exact project name supplied.");
+            if (query.Project != null && projects.Length > 1)
+                throw new InvalidOperationException("The project name is ambiguous in the current solution.");
+
+            var hits = new List<SearchHit>();
+            var seen = new HashSet<(ProjectId, SyntaxTree, int, string, string)>();
+            var warnings = new HashSet<string>();
+            SearchHit symbol = null;
+            bool Add(Project project, Location location, string kind, string signature)
+            {
+                token.ThrowIfCancellationRequested();
+                // Physical coordinates must round-trip through find_references even
+                // in a file containing #line or #ExternalSource directives.
+                var span = location.IsInSource ? location.GetLineSpan() : default;
+                if (!span.IsValid || !Path.IsPathRooted(span.Path))
+                {
+                    warnings.Add("Skipped locations without a physical source path.");
+                    return true;
+                }
+                // Related symbols (e.g. a type and its constructor) can report
+                // the same use. Count a source position once per signature.
+                if (!seen.Add((project.Id, location.SourceTree, location.SourceSpan.Start, kind, signature)))
+                    return true;
+                if (hits.Count == SearchReports.Limit) return false;
+                hits.Add(new SearchHit
+                {
+                    project = project.Name, language = project.Language, file = span.Path,
+                    line = span.StartLinePosition.Line + 1, column = span.StartLinePosition.Character + 1,
+                    kind = kind, signature = signature
+                });
+                return true;
+            }
+
+            string Render(bool truncated) =>
+                SearchReports.Render(references, solution.FilePath, symbol, hits, warnings, truncated);
+
+            if (!references)
+            {
+                foreach (var project in projects)
+                {
+                    var declarations = await SymbolFinder.FindSourceDeclarationsAsync(project, query.Name,
+                        project.Language == LanguageNames.VisualBasic, SymbolFilter.TypeAndMember, token)
+                        .ConfigureAwait(false);
+                    foreach (var declaration in declarations)
+                    {
+                        if (declaration.IsImplicitlyDeclared) continue;
+                        var signature = declaration.ToDisplayString();
+                        foreach (var location in declaration.Locations)
+                            if (!Add(project, location, declaration.Kind.ToString(), signature)) return Render(true);
+                    }
+                }
+                return Render(false);
+            }
+
+            var ids = new HashSet<ProjectId>(projects.Select(p => p.Id));
+            var documents = solution.GetDocumentIdsWithFilePath(query.ResolveFile(solution.FilePath))
+                .Where(id => ids.Contains(id.ProjectId)).Select(id => solution.GetDocument(id))
+                .Where(doc => doc != null).ToArray();
+            if (documents.Length == 0)
+                throw new ArgumentException("The file is not a loaded C# or Visual Basic document in the selected scope.");
+            if (documents.Length > 1)
+                throw new ArgumentException("The file belongs to multiple documents. Supply a unique project name.");
+
+            var document = documents[0];
+            var target = await ResolveSymbolAsync(document, query, token).ConfigureAwait(false);
+            symbol = new SearchHit
+            {
+                project = document.Project.Name, language = document.Project.Language, file = document.FilePath,
+                line = query.Line, column = query.Column, kind = target.Kind.ToString(), signature = target.ToDisplayString()
+            };
+            // The project argument disambiguates the input. Callers may be in other projects.
+            var groups = await SymbolFinder.FindReferencesAsync(target, solution, token).ConfigureAwait(false);
+            foreach (var group in groups)
+            foreach (var reference in group.Locations)
+            {
+                token.ThrowIfCancellationRequested();
+                if (!Supported(reference.Document.Project)) continue;
+                if (reference.IsCandidateLocation)
+                {
+                    warnings.Add("Skipped candidate references that Roslyn could not bind conclusively.");
+                    continue;
+                }
+                if (!Add(reference.Document.Project, reference.Location, symbol.kind, symbol.signature))
+                    return Render(true);
+            }
+            return Render(false);
+        }
+
+        private static bool Supported(Project project) => project.SupportsCompilation &&
+            (project.Language == LanguageNames.CSharp || project.Language == LanguageNames.VisualBasic);
+
+        private static async Task<ISymbol> ResolveSymbolAsync(Document document, SearchQuery query,
+            CancellationToken token)
+        {
+            var text = await document.GetTextAsync(token).ConfigureAwait(false);
+            if (query.Line > text.Lines.Count)
+                throw new ArgumentException("line is outside the current document.");
+            var line = text.Lines[query.Line - 1];
+            if (query.Column > line.Span.Length)
+                throw new ArgumentException("column is outside the specified line.");
+            var position = line.Start + (query.Column - 1);
+            var root = await document.GetSyntaxRootAsync(token).ConfigureAwait(false);
+            var syntax = root?.FindToken(position) ?? default;
+            // SymbolFinder accepts caret positions just past an identifier and
+            // may choose the first candidate of an unresolved overload group.
+            if (!syntax.Span.Contains(position) ||
+                (syntax.Text.Length == 1 && ".,;:(){}[]".IndexOf(syntax.Text[0]) >= 0))
+                throw new ArgumentException("Place the position inside a symbol in the current document.");
+            var model = await document.GetSemanticModelAsync(token).ConfigureAwait(false);
+            if (model == null)
+                throw new InvalidOperationException("Roslyn has no semantic model for the selected document.");
+            if (model.GetSymbolInfo(syntax.Parent, token).CandidateReason != CandidateReason.None)
+                throw new ArgumentException("Roslyn could not bind a unique symbol here. Use a declaration or an unambiguous reference.");
+            return await SymbolFinder.FindSymbolAtPositionAsync(document, position, token).ConfigureAwait(false)
+                ?? throw new ArgumentException("Roslyn could not resolve a symbol at this position.");
+        }
+    }
+}

@@ -147,10 +147,9 @@ namespace DeepSeekHarness.Bridge
             if (tool == null)
                 return ErrorResult("unknown tool: " + name);
 
-            var arguments = JsonRpc.ReadArguments(JsonRpc.ReadRawMember(paramsJson, "arguments"));
-
             try
             {
+                var arguments = JsonRpc.ReadArguments(JsonRpc.ReadRawMember(paramsJson, "arguments"), tool.InputSchemaJson);
                 var invoker = ToolInvoker;
                 if (invoker == null)
                     return ErrorResult("this Visual Studio instance serves no tools");

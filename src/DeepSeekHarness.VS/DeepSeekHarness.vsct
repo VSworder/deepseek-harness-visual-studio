@@ -2,18 +2,6 @@
 <CommandTable xmlns="http://schemas.microsoft.com/VisualStudio/2005-10-18/CommandTable"
               xmlns:xs="http://www.w3.org/2001/XMLSchema">
 
-  <!--
-    Command surface for the extension.
-
-    Two commands, both reachable from Tools and from the editor's context menu:
-      - Start session: opens a terminal running the gated DeepSeek Harness profile.
-      - Status: reports whether the gate is actually armed, without starting anything.
-
-    The status command exists because every failure mode here is quiet: a profile that
-    cannot load the hook still runs, so the only honest answer to "is this working?"
-    comes from inspecting the installation, not from the session's behaviour.
-  -->
-
   <Extern href="stdidcmd.h" />
   <Extern href="vsshlids.h" />
 
@@ -45,7 +33,16 @@
         <Strings>
           <ButtonText>Start session</ButtonText>
           <CommandName>Start session</CommandName>
-          <ToolTipText>Open a terminal running DeepSeek Harness with the diff gate armed</ToolTipText>
+          <ToolTipText>Start DSH Web for the active solution with the VS gate plugin</ToolTipText>
+        </Strings>
+      </Button>
+
+      <Button guid="guidDeepSeekHarnessCmdSet" id="cmdStartTui" priority="0x0180" type="Button">
+        <Parent guid="guidDeepSeekHarnessCmdSet" id="DeepSeekHarnessGroup" />
+        <Strings>
+          <ButtonText>Start TUI session</ButtonText>
+          <CommandName>Start TUI session</CommandName>
+          <ToolTipText>Start the optional dsh-tui launcher for the active solution</ToolTipText>
         </Strings>
       </Button>
 
@@ -53,7 +50,7 @@
         <Parent guid="guidDeepSeekHarnessCmdSet" id="DeepSeekHarnessGroup" />
         <Strings>
           <ButtonText>Status&#8230;</ButtonText>
-          <CommandName>Start session</CommandName>
+          <CommandName>DeepSeek Harness status</CommandName>
         </Strings>
       </Button>
 
@@ -61,7 +58,7 @@
         <Parent guid="guidDeepSeekHarnessCmdSet" id="DeepSeekHarnessContextGroup" />
         <Strings>
           <ButtonText>Start DeepSeek Harness session</ButtonText>
-          <CommandName>Start session</CommandName>
+          <CommandName>Start DeepSeek Harness session</CommandName>
         </Strings>
       </Button>
       <Button guid="guidDeepSeekHarnessCmdSet" id="cmdOpenLog" priority="0x0400" type="Button">
@@ -96,7 +93,8 @@
       <IDSymbol name="cmdStartSessionContext" value="0x0101" />
       <IDSymbol name="cmdStatus" value="0x0102" />
       <IDSymbol name="cmdOpenLog" value="0x0103" />
-        <IDSymbol name="cmdRemove" value="0x0104" />
+      <IDSymbol name="cmdRemove" value="0x0104" />
+      <IDSymbol name="cmdStartTui" value="0x0105" />
     </GuidSymbol>
 
     <!--

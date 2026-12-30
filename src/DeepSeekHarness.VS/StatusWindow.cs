@@ -33,7 +33,7 @@ namespace DeepSeekHarness.VS
 
             var headline = new TextBlock
             {
-                Text = "Is the diff gate armed?",
+                Text = "Bridge and session status",
                 FontSize = 15,
                 FontWeight = FontWeights.SemiBold,
                 Margin = new Thickness(0, 0, 0, 8)

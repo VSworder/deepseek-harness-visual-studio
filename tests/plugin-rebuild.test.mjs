@@ -12,8 +12,7 @@
 // Run: node tests/plugin-rebuild.test.mjs
 
 import { createServer } from 'node:http';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -25,13 +24,15 @@ const pluginUrl = pathToFileURL(join(here, '..', 'packages', 'dsh-plugin-vs-gate
 // the machine happens to have, and a real Visual Studio running alongside turns the "no
 // bridge" cases into a live bridge answering - which then fails as a denial, nowhere near the
 // cause.
-const scratchLocalAppData = mkdtempSync(join(tmpdir(), 'vs-gate-appdata-'));
-process.env.LOCALAPPDATA = scratchLocalAppData;
+const artifacts = join(here, '..', 'artifacts');
+mkdirSync(artifacts, { recursive: true });
+const workDir = mkdtempSync(join(artifacts, 'vs-gate-test-'));
+process.env.LOCALAPPDATA = workDir;
+delete process.env.DSH_VS_BRIDGE_PORT;
+delete process.env.DSH_VS_BRIDGE_TOKEN;
 process.on('exit', () => {
-	try { rmSync(scratchLocalAppData, { recursive: true, force: true }); } catch { /* best effort */ }
+  rmSync(workDir, { recursive: true, force: true, maxRetries: 3 });
 });
-
-const workDir = mkdtempSync(join(tmpdir(), 'vs-gate-test-'));
 
 let failures = 0;
 let checks = 0;
@@ -49,14 +50,14 @@ function check(label, actual, expected) {
 }
 
 /** Loads the plugin and returns the pre-execute listener apply() registered. */
-async function loadListener(module) {
+async function loadListener(warnings = []) {
   const { apply } = await import(`${pluginUrl}?v=${Math.random()}`);
   let captured = null;
   const ctx = {
     // No loader: this host cannot mount anything, which the plugin has to accept rather than
-  // crash on. The mount path has its own test below.
-  get() { return undefined; },
-  effect(fn) {
+    // crash on.
+    get() { return undefined; },
+    effect(fn) {
       // Drive the generator to completion so ctx.on(...) runs and the listener is captured.
       // No value is passed back: the plugin's generator only calls ctx.on and then ends.
       for (const _ of fn()) { /* the effect body registers its own listeners */ }
@@ -65,7 +66,7 @@ async function loadListener(module) {
       if (event === 'tools/pre-execute') captured = listener;
       return () => {};
     },
-    logger: { warn() {} }
+    logger: { warn(message) { warnings.push(message); } }
   };
   apply(ctx);
   if (captured === null) throw new Error('apply() did not register a tools/pre-execute listener');
@@ -73,7 +74,7 @@ async function loadListener(module) {
 }
 
 /** Runs one review against a loopback bridge that records payloads and answers `verdict`. */
-async function review(listener, toolName, args, verdict = { accept: true }) {
+async function review(listener, toolName, args, verdict = { accept: true }, downstream = { kind: 'allow' }, agent) {
   const received = [];
   const server = createServer((req, res) => {
     let raw = '';
@@ -81,6 +82,7 @@ async function review(listener, toolName, args, verdict = { accept: true }) {
     req.on('data', (chunk) => { raw += chunk; });
     req.on('end', () => {
       received.push(raw);
+      if (typeof verdict === 'function') return verdict(res);
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify(verdict));
     });
@@ -92,8 +94,8 @@ async function review(listener, toolName, args, verdict = { accept: true }) {
   let decision;
   try {
     decision = await listener(
-      { name: toolName, arguments: args, callId: 'call-1', signal: undefined },
-      async () => ({ kind: 'allow' })
+      { name: toolName, arguments: args, callId: 'call-1', signal: undefined, agent },
+      async () => downstream
     );
   } finally {
     await new Promise((resolve) => server.close(resolve));
@@ -101,7 +103,7 @@ async function review(listener, toolName, args, verdict = { accept: true }) {
     delete process.env.DSH_VS_BRIDGE_TOKEN;
   }
 
-  return { decision, payload: received.length > 0 ? JSON.parse(received[0]) : null };
+  return { decision, payload: received.length > 0 ? JSON.parse(received[0]) : null, count: received.length };
 }
 
 function fileWith(contents) {
@@ -111,7 +113,8 @@ function fileWith(contents) {
 }
 
 console.log('VS gate plugin: proposal reconstruction\n');
-const listener = await loadListener();
+const warnings = [];
+const listener = await loadListener(warnings);
 
 // --- write -----------------------------------------------------------------------
 {
@@ -180,6 +183,16 @@ const listener = await loadListener();
   const r = await review(listener, 'str_replace_editor', { command: 'insert', path, insert_line: 0, new_str: 'FIRST' });
   check('insert at 0: proposed', r.payload.newContents, 'FIRST\nL1\nL2\n');
 }
+{
+  const path = fileWith('L1\r\nL2\r\n');
+  const r = await review(listener, 'str_replace_editor', { command: 'insert', path, insert_line: 3, new_str: 'LAST' });
+  check('insert after final empty line', r.payload.newContents, 'L1\r\nL2\r\n\nLAST');
+  const replaced = await review(listener, 'str_replace_editor',
+    { command: 'str_replace', path, old_str: 'L1\r\n', new_str: '$&\n' });
+  check('str_replace keeps raw line endings and literal replacement', replaced.payload.newContents, '$&\nL2\r\n');
+  const unknown = await review(listener, 'str_replace_editor', { command: 'rewrite', path });
+  check('unrecognised editor command asks', unknown.decision.kind, 'ask');
+}
 
 // --- a deletion -------------------------------------------------------------------
 {
@@ -212,6 +225,147 @@ const listener = await loadListener();
   check('reject: reason carried', r.decision.reason, 'not this way');
 }
 
+// --- VS accepts and declines both preserve other pre-execute hooks -------------------
+{
+  const args = { file_path: fileWith('aaa'), content: 'bbb' };
+  for (const verdict of [{ accept: true }, { ask: true }]) {
+    for (const kind of ['allow', 'ask', 'deny', 'cancel']) {
+      const policy = { kind, reason: 'existing user policy' };
+      const r = await review(listener, 'write', args, verdict, policy);
+      check(`${JSON.stringify(verdict)}: preserves downstream ${kind}`, r.decision, policy);
+    }
+  }
+  const second = await loadListener();
+  const both = (exec, next) => listener(exec, () => second(exec, next));
+  const r = await review(both, 'write', args);
+  check('profile plus patch: one diff only', r.count, 1);
+  for (const invalid of [null, {}, { accept: 'true' }, { accept: true, ask: true },
+    res => res.end('bad json'), res => { res.writeHead(503); res.end('{}'); }]) {
+    const before = warnings.length;
+    const result = await review(listener, 'write', args, invalid);
+    check('invalid bridge answer: request DSH approval', result.decision.kind, 'ask');
+    check('invalid bridge answer: warning', warnings.length, before + 1);
+  }
+  const blocked = await review(listener, 'write', args, {}, { kind: 'deny', reason: 'policy' });
+  check('fallback cannot override an existing denial', blocked.decision.reason, 'policy');
+  const cancelled = await review((exec, next) => listener({ ...exec, signal: AbortSignal.abort() }, next), 'write', args);
+  check('cancelled review does not reach the bridge', cancelled.count, 0);
+  check('cancelled review does not fall back to approval', cancelled.decision.kind, 'cancel');
+  const unreadable = await review(listener, 'write', { ...args, file_path: workDir });
+  check('unreadable source is not shown as a new file', unreadable.payload, null);
+  check('unreadable source asks', unreadable.decision.kind, 'ask');
+  const binary = await review(listener, 'write', { ...args, file_path: fileWith(Buffer.from([0xff, 0xfe])) });
+  check('invalid UTF-8 asks', binary.decision.kind, 'ask');
+  const agent = { session: { header: { cwd: workDir } } };
+  const relative = await review(listener, 'write',
+    { file_path: 'relative.cs', content: 'aaa' }, { accept: true }, undefined, agent);
+  check('new file in a web session uses session cwd', relative.payload.filePath, join(workDir, 'relative.cs'));
+  writeFileSync(join(workDir, 'relative.cs'), 'aaa');
+  const edit = await review(listener, 'edit',
+    { file_path: 'relative.cs', old_string: 'aaa', new_string: '$&' }, { accept: true }, undefined, agent);
+  check('session working directory for the bridge', edit.payload.cwd, workDir);
+  check('relative paths resolved within the session', edit.payload.filePath, join(workDir, 'relative.cs'));
+  check('replacement text is literal', edit.payload.newContents, '$&');
+}
+
+// --- shell and unknown-tool checks must never execute the command -------------------
+{
+  const agent = { session: { header: { cwd: workDir } } };
+  const downstream = { kind: 'allow' };
+  const invoke = (name, args, policy = downstream, caller = agent) =>
+    listener({ name, arguments: args, agent: caller }, async () => policy);
+  const write = { command: 'Set-Content src/Foo.cs private-value' };
+  const patch = { file_path: 'src/Foo.cs', patch: 'private-value' };
+  check('standalone shell: no prompt', await invoke('pwsh', write), downstream);
+  check('standalone new tool: no prompt', await invoke('apply_patch', patch), downstream);
+  process.env.DSH_VS_BRIDGE_PORT = '12345';
+  check('port without token: no new shell prompt', await invoke('pwsh', write), downstream);
+  process.env.DSH_VS_BRIDGE_TOKEN = 'test-token';
+  const start = warnings.length;
+  try {
+    for (const [name, command, workdir] of [
+      ['pwsh', write.command],
+      ['pwsh', 'Set-Content -Value x -LiteralPath "src\\two words.cs"'],
+      ['pwsh', 'Write-Output x | Out-File -FilePath src/Foo.cs'],
+      ['pwsh', 'dotnet test; Add-Content src/test.cs value'],
+      ['pwsh', 'Remove-Item -Force -Path .\\Foo.cs'],
+      ['pwsh', '[System.IO.File]::WriteAllText("Foo.cs", "test")'],
+      ['pwsh', "Set-Location obj; Set-Content ..\\Foo.cs x"],
+      ['pwsh', 'Copy-Item -Destination src/X.cs -Path obj/X.cs'],
+      ['pwsh', 'cmd.exe /c "echo x>>src\\Bar.cs"'],
+      ['cmd', 'del /Q src\\Foo.cs'],
+      ['cmd', 'copy /Y obj\\Foo.cs src\\Foo.cs'],
+      ['bash', 'echo x>src/x.js'],
+      ['bash', 'git status && sed -i "s/foo/bar/g" src/Foo.cs'],
+      ['bash', 'sed --in-place=.bak "s/a/b/" Foo.cs'],
+      ['bash', 'cp bin/a.cs src/a.cs'],
+      ['bash', 'mv src/a.cs obj/a.cs'],
+      ['bash', 'rm -f bin/output.txt src/main.c'],
+      ['bash', 'git checkout -- src/Foo.cs'],
+      ['bash', 'git checkout HEAD -- src/Foo.cs'],
+      ['bash', 'git -C src checkout -- Foo.cs'],
+      ['bash', 'git restore -- src/Foo.cs'],
+      ['bash', 'dotnet build || echo x > src/Missing.cs'],
+      ['bash', 'echo done\nrm src/main.c'],
+      ['bash', 'cd bin && rm ../src/Bar.cs'],
+      ['bash', 'rm ../src/Bar.cs', 'obj'],
+      ['shell', 'bash -lc "rm src/Foo.cs"'],
+      ['pwsh', `Set-Content "${join(workDir, 'absolute.cs')}" x`]
+    ]) {
+      const decision = await invoke(name, { command, workdir });
+      check(`${name} asks: ${command}`, decision.kind, 'ask');
+    }
+    for (const [name, command, workdir] of [
+      ['pwsh', 'Get-Content src/Foo.cs | Select-String "Set-Content"'],
+      ['pwsh', 'Write-Host "rm src/x > src/y"'],
+      ['pwsh', 'Set-Content -Path .\\bin\\debug\\Foo.cs -Value hi'],
+      ['pwsh', 'Set-Content -Encoding UTF8 .\\bin\\debug\\Foo.cs hi'],
+      ['pwsh', '[IO.File]::WriteAllText("obj/Foo.cs", "test")'],
+      ['pwsh', 'Add-Content obj/foo.cs x; dotnet test'],
+      ['pwsh', 'dotnet build *> $null'],
+      ['cmd', 'msbuild App.sln >NUL 2>&1'],
+      ['bash', 'git status && git diff -- src/a.cs && git log'],
+      ['bash', 'git status # echo x > Foo.cs'],
+      ['bash', 'cd bin && rm foo.tmp'],
+      ['bash', 'git checkout other-branch'],
+      ['bash', 'git -C obj restore artifact.cs'],
+      ['bash', 'dotnet build && dotnet test > obj/result.txt'],
+      ['bash', 'cat src/Foo.cs > /dev/null'],
+      ['bash', 'cp src/Foo.cs bin/Foo.cs'],
+      ['bash', 'sed -i "s/foo/bar/" project/obj/Foo.cs'],
+      ['bash', 'rm -rf bin obj'],
+      ['bash', 'echo x > ../outside.cs'],
+      ['bash', 'rm file.cs', 'obj'],
+      ['bash', 'rm file.cs', '../sibling']
+    ]) {
+      check(`${name} passes through: ${command}`, await invoke(name, { command, workdir }), downstream);
+    }
+    check('shell still asks without a downstream decision',
+      (await listener({ name: 'pwsh', arguments: write, agent }, async () => undefined)).kind, 'ask');
+    for (const kind of ['deny', 'cancel', 'ask']) {
+      const policy = { kind, reason: 'existing policy' };
+      check(`shell keeps downstream ${kind}`, await invoke('pwsh', write, policy), policy);
+    }
+    for (const name of ['read', 'get_patch', 'read_file', 'mcp__vs__get_environment',
+      'mcp__vs__find_symbols', 'mcp__vs__find_references', 'run_tests', 'todo_write', 'mcp__other__delete_issue']) {
+      check(`unrelated tool: ${name}`, await invoke(name, {}), downstream);
+    }
+    for (const name of ['apply_patch', 'multiEdit', 'mcp__other__write_file', 'update_file']) {
+      const before = warnings.length;
+      check(`${name} asks on first use`, (await invoke(name, patch)).kind, 'ask');
+      check(`${name} delegates on repeat`, await invoke(name, patch), downstream);
+      check(`${name} logs once`, warnings.length, before + 1);
+      check(`${name} identified in warning`, warnings.at(-1).includes(name), true);
+      check(`${name} asks in a new session`, (await invoke(name, patch, downstream, { session: {} })).kind, 'ask');
+    }
+    check('log identifies shell', warnings.slice(start).some(message => message.includes('pwsh')), true);
+    check('log omits private arguments', warnings.join('').includes('private-value'), false);
+  } finally {
+    delete process.env.DSH_VS_BRIDGE_PORT;
+    delete process.env.DSH_VS_BRIDGE_TOKEN;
+  }
+}
+
 // --- no bridge anywhere: the plugin has no opinion --------------------------------
 // Diverges from the extension-launched case on purpose. Installed standalone with no
 // Visual Studio open there is no window to route to, so the plugin stays out of the way
@@ -237,7 +391,7 @@ const listener = await loadListener();
 // `review` above always injects the variables, so it cannot exercise this. These cases run
 // the listener with the environment clear and a lock file in place.
 {
-  const { mkdirSync, writeFileSync, unlinkSync, rmSync } = await import('node:fs');
+  const { unlinkSync } = await import('node:fs');
   const lockDir = join(process.env.LOCALAPPDATA, 'DeepSeekHarness', 'vs-bridge');
   mkdirSync(lockDir, { recursive: true });
 
@@ -292,6 +446,12 @@ const listener = await loadListener();
     check('lock with a BOM: request reaches the bridge', r.payload !== null, true);
     check('lock with a BOM: verdict applied', r.decision.kind, 'allow');
     check('lock with a BOM: proposed bytes', r.payload.newContents, 'bbb\n');
+  }
+
+  for (const [name, args] of [['pwsh', { command: 'Set-Content Foo.cs x' }], ['apply_patch', {}]]) {
+    const r = await reviewViaLock(port => JSON.stringify({ port, authToken: 'tok' }), name, args);
+    check(`standalone with live lock: ${name} passes through`, r.decision.kind, 'allow');
+    check(`standalone with live lock: no ${name} diff request`, r.payload, null);
   }
 
   // A lock file that is not JSON at all: nothing to route to, so no opinion - the harness

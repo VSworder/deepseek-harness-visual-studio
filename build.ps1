@@ -26,19 +26,29 @@ function Find-VsInstallRoot {
 
     if ($Explicit) { return $Explicit }
 
-    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
     if (Test-Path $vswhere) {
-        $path = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.CoreEditor -property installationPath
+        $path = & $vswhere -latest -products * -version '[17.14,18.0)' -requires Microsoft.VisualStudio.Component.CoreEditor -property installationPath
         if ($path) { return $path.Trim() }
     }
 
-    throw "Visual Studio not found. Pass -VsInstallRoot explicitly."
+    throw "The common VSIX requires VS 2022 17.14 reference assemblies. Pass -VsInstallRoot explicitly."
 }
 
-$vsRoot = Find-VsInstallRoot -Explicit $VsInstallRoot
-Write-Host "Visual Studio : $vsRoot"
+$vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+$vsRoot = (Resolve-Path -LiteralPath (Find-VsInstallRoot -Explicit $VsInstallRoot)).Path
+$hostVersion = (Get-Item -LiteralPath (Join-Path $vsRoot 'Common7\IDE\devenv.exe')).VersionInfo
+if ($hostVersion.ProductMajorPart -ne 17 -or $hostVersion.ProductMinorPart -ne 14) {
+    throw "-VsInstallRoot must point to VS 2022 17.14. Using newer runtime references would break VS 2022."
+}
+Write-Host "VS reference assemblies: $vsRoot"
 
-$msbuild = Join-Path $vsRoot 'MSBuild\Current\Bin\MSBuild.exe'
+$buildRoot = $vsRoot
+if (Test-Path $vswhere) {
+    $latest = & $vswhere -latest -products * -requires Microsoft.Component.MSBuild -property installationPath
+    if ($latest) { $buildRoot = $latest.Trim() }
+}
+$msbuild = Join-Path $buildRoot 'MSBuild\Current\Bin\MSBuild.exe'
+Write-Host "MSBuild: $msbuild"
 if (-not (Test-Path $msbuild)) { throw "MSBuild not found at $msbuild" }
 
 # The VSIX packaging targets live in the VS install; without the workload the build fails
@@ -60,7 +70,7 @@ function Find-VsSdkTargets {
         Select-Object -First 1
 }
 
-$vsSdkTargets = Find-VsSdkTargets -Root $vsRoot
+$vsSdkTargets = Find-VsSdkTargets -Root $buildRoot
 if (-not $vsSdkTargets) {
     Write-Warning "Microsoft.VsSDK.targets not found. Install the 'Visual Studio extension development' workload."
 }
@@ -77,11 +87,12 @@ $project = Join-Path $repoRoot 'src\DeepSeekHarness.Vsix\DeepSeekHarness.Vsix.cs
 $buildStarted = Get-Date
 
 Write-Host "`n==> Restoring" -ForegroundColor Cyan
-& $msbuild $project /t:Restore /p:Configuration=$Configuration /v:minimal /nologo
+$properties = @("/p:Configuration=$Configuration", "/p:VsInstallRoot=$vsRoot", '/v:minimal', '/nologo')
+& $msbuild $project /t:Restore @properties
 if ($LASTEXITCODE -ne 0) { throw "Restore failed." }
 
 Write-Host "`n==> Building and packaging" -ForegroundColor Cyan
-& $msbuild $project /p:Configuration=$Configuration /v:minimal /nologo
+& $msbuild $project /t:Rebuild @properties
 if ($LASTEXITCODE -ne 0) { throw "Build failed." }
 
 # Only a .vsix this run wrote counts. Picking the newest file in artifacts also picks up a
@@ -96,7 +107,7 @@ Write-Host "`nVSIX: $($vsix.FullName)  ($([math]::Round($vsix.Length / 1KB)) KB)
 
 if ($Install) {
     Write-Host "`n==> Installing into Visual Studio" -ForegroundColor Cyan
-    $vsixInstaller = Join-Path $vsRoot 'Common7\IDE\VSIXInstaller.exe'
+    $vsixInstaller = Join-Path $buildRoot 'Common7\IDE\VSIXInstaller.exe'
     if (-not (Test-Path $vsixInstaller)) { throw "VSIXInstaller.exe not found at $vsixInstaller" }
 
     # Quiet install; the installer needs elevation to write into the VS install folder.

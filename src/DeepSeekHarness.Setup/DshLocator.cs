@@ -141,30 +141,14 @@ namespace DeepSeekHarness.Setup
         /// </summary>
         public static string TuiCommandPath => FindTuiCommand();
 
-        /// <summary>
-        /// Arguments for the terminal profile: run the TUI through cmd.exe with the bridge
-        /// patch attached.
-        /// </summary>
-        /// <remarks>
-        /// cmd.exe is required because <c>dsh-tui.cmd</c> is a batch launcher, not an
-        /// executable: handing the .cmd path straight to the terminal starts a process that
-        /// produces no session, which is exactly what was observed before this change.
-        /// <c>/k</c> keeps the window open so a failed start can be read instead of the tab
-        /// vanishing.
-        ///
-        /// Quoting follows cmd's rule that the whole command line after /k is wrapped in one
-        /// extra pair of quotes when the first token is itself quoted.
-        /// </remarks>
-        public static string BuildTuiArguments()
+        // The extra pair of quotes belongs to cmd /s. The script path may
+        // contain spaces even if the solution directory does not.
+        public static string BuildSessionArguments(bool tui)
         {
-            var script = BridgeInstaller.StartScriptPath;
-
-            // One argument, no quoting games. The terminal hands Location and Arguments to
-            // CreateProcess, which does no shell parsing, so anything more elaborate than a
-            // single token was previously swallowed: the tab opened and cmd.exe sat idle.
-            // The script lives under the user profile, so this path has no spaces.
-            return "/k \"" + script + "\"";
+            return "/d /s /k \"\"" + BridgeInstaller.StartScriptPath + "\" " + (tui ? "tui" : "web") + "\"";
         }
+
+        public static string BuildTuiArguments() => BuildSessionArguments(true);
 
         /// <summary>
         /// npm global roots to search, most likely first. npm puts launchers in

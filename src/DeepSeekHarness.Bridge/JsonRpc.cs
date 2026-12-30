@@ -10,107 +10,83 @@ namespace DeepSeekHarness.Bridge
     /// <remarks>
     /// Deliberately not a general parser. It extracts one member at a time by tracking
     /// string state and bracket depth, which is enough for JSON-RPC envelopes and keeps this
-    /// assembly free of dependencies 鈥?it has to load inside devenv with nothing else shipped.
+    /// assembly free of dependencies inside devenv.
     ///
     /// A hand-written reader is only safe if it never guesses: anything the helpers cannot
     /// read confidently comes back as null, and the caller answers with a protocol error.
     /// </remarks>
     internal static class JsonRpc
     {
-        /// <summary>Index just past the value of <paramref name="name"/>, or -1.</summary>
-        private static int FindValueStart(string json, string name)
+        // Search arguments have their own "name". Read only direct members:
+        // JSON-RPC permits params.arguments to precede params.name.
+        private static IEnumerable<KeyValuePair<string, string>> Members(string json)
         {
-            if (string.IsNullOrEmpty(json)) return -1;
-
-            var key = "\"" + name + "\"";
-            var from = 0;
-
-            while (true)
+            if (string.IsNullOrWhiteSpace(json)) yield break;
+            int i = 0;
+            void SkipSpace()
             {
-                var at = json.IndexOf(key, from, StringComparison.Ordinal);
-                if (at < 0) return -1;
-
-                // Only accept the key where a key can legally be: after '{' or ','.
-                var probe = at - 1;
-                while (probe >= 0 && char.IsWhiteSpace(json[probe])) probe--;
-                if (probe < 0 || (json[probe] != '{' && json[probe] != ','))
-                {
-                    from = at + key.Length;
-                    continue;
-                }
-
-                var colon = json.IndexOf(':', at + key.Length);
-                if (colon < 0) return -1;
-
-                var start = colon + 1;
-                while (start < json.Length && char.IsWhiteSpace(json[start])) start++;
-                return start < json.Length ? start : -1;
+                while (i < json.Length && char.IsWhiteSpace(json[i])) i++;
             }
+
+            SkipSpace();
+            if (i >= json.Length || json[i++] != '{') throw new FormatException("Expected a JSON object.");
+            SkipSpace();
+            while (i < json.Length && json[i] != '}')
+            {
+                var key = ReadQuoted(json, i, out var afterKey);
+                if (key == null) throw new FormatException("Expected a JSON property name.");
+                i = afterKey;
+                SkipSpace();
+                if (i >= json.Length || json[i++] != ':') throw new FormatException("Expected a colon after the property name.");
+                SkipSpace();
+                var end = ScanValue(json, i);
+                if (end <= i) throw new FormatException("Expected a JSON property value.");
+                yield return new KeyValuePair<string, string>(key, json.Substring(i, end - i));
+                i = end;
+                SkipSpace();
+                if (i < json.Length && json[i] == '}') break;
+                if (i >= json.Length || json[i++] != ',') throw new FormatException("Expected a comma between properties.");
+                SkipSpace();
+            }
+            if (i >= json.Length) throw new FormatException("Incomplete JSON object.");
         }
 
-        /// <summary>True when the object carries the named member.</summary>
-        public static bool HasMember(string json, string name)
-        {
-            return FindValueStart(json, name) >= 0;
-        }
+        public static bool HasMember(string json, string name) => ReadRawMember(json, name) != null;
 
-        /// <summary>The member's raw JSON text, or null. Used for ids, which may be any type.</summary>
         public static string ReadRawMember(string json, string name)
         {
-            var start = FindValueStart(json, name);
-            if (start < 0) return null;
-
-            var end = ScanValue(json, start);
-            return end < 0 ? null : json.Substring(start, end - start);
+            foreach (var member in Members(json))
+                if (member.Key == name) return member.Value;
+            return null;
         }
 
-        /// <summary>The member as a string, or null when absent or not a string.</summary>
         public static string ReadString(string json, string name)
         {
-            var start = FindValueStart(json, name);
-            if (start < 0 || json[start] != '"') return null;
-
-            return ReadQuoted(json, start, out _);
+            var raw = ReadRawMember(json, name);
+            return raw != null && raw[0] == '"' ? ReadQuoted(raw, 0, out _) : null;
         }
 
-        /// <summary>
-        /// Reads a <c>tools/call</c> arguments object into a string map. Nested objects and
-        /// arrays are preserved as raw JSON text, which is what the tools see.
-        /// </summary>
-        public static IReadOnlyDictionary<string, string> ReadArguments(string argumentsJson)
+        // Preserve the original primitive type until the schema check. Once
+        // decoded into the tool's string map, 1 and "1" are indistinguishable.
+        public static IReadOnlyDictionary<string, string> ReadArguments(string argumentsJson, string schema = null)
         {
             var result = new Dictionary<string, string>(StringComparer.Ordinal);
-            if (string.IsNullOrWhiteSpace(argumentsJson)) return result;
-
-            var text = argumentsJson.Trim();
-            if (text.Length < 2 || text[0] != '{') return result;
-
-            var i = 1;
-            while (i < text.Length)
+            if (argumentsJson == null) return result;
+            var properties = ReadRawMember(schema, "properties");
+            foreach (var member in Members(argumentsJson))
             {
-                while (i < text.Length && (char.IsWhiteSpace(text[i]) || text[i] == ',')) i++;
-                if (i >= text.Length || text[i] == '}') break;
-                if (text[i] != '"') break;
-
-                var key = ReadQuoted(text, i, out var afterKey);
-                if (key == null) break;
-
-                i = afterKey;
-                while (i < text.Length && char.IsWhiteSpace(text[i])) i++;
-                if (i >= text.Length || text[i] != ':') break;
-                i++;
-                while (i < text.Length && char.IsWhiteSpace(text[i])) i++;
-
-                var end = ScanValue(text, i);
-                if (end < 0) break;
-
-                var raw = text.Substring(i, end - i);
-
-                // Unwrap plain strings so tools receive the value, not its JSON encoding.
-                result[key] = raw.Length > 0 && raw[0] == '"' ? ReadQuoted(raw, 0, out _) : raw;
-                i = end;
+                var key = member.Key;
+                var raw = member.Value;
+                var type = ReadString(ReadRawMember(properties, key), "type");
+                var quoted = raw[0] == '"';
+                if (type == "string" && !quoted)
+                    throw new ArgumentException(key + " must be a string.");
+                if (type == "integer" && !long.TryParse(raw, System.Globalization.NumberStyles.AllowLeadingSign,
+                    System.Globalization.CultureInfo.InvariantCulture, out _))
+                    throw new ArgumentException(key + " must be an integer.");
+                if (result.ContainsKey(key)) throw new ArgumentException("Duplicate argument " + key + ".");
+                result.Add(key, quoted ? ReadQuoted(raw, 0, out _) : raw);
             }
-
             return result;
         }
 

@@ -3,8 +3,8 @@
  *
  * Intercepts the file-writing tools before their body runs and asks the Visual Studio
  * extension to show the change in its own diff window. The verdict becomes this call's
- * pre-execute decision: accept writes the file, reject fails the call with the reviewer's
- * reason attached, so the model sees why.
+ * pre-execute decision: accept continues through DSH's other checks, reject fails the
+ * call with the reviewer's reason attached, so the model sees why.
  *
  * This is a DeepSeek Harness plugin, not a Claude Code hook. The earlier arrangement
  * borrowed `@deepseek-ai/dsh-hooks-claude-code` and spoke Claude Code's
@@ -23,7 +23,7 @@
  */
 
 import { readFileSync, readdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, relative, resolve, isAbsolute } from 'node:path';
 import { request } from 'node:http';
 
 /** Cordis plugin name, used by loader diagnostics. */
@@ -62,14 +62,30 @@ const UNAVAILABLE = Object.freeze({ kind: 'ask', reason: 'the Visual Studio revi
 /** How long to wait for a verdict before giving up on the user having seen it. */
 const REVIEW_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 
+// The profile and the VS patch can load two copies of this module. They see the same
+// execution object during next(), even when their module paths and contexts differ.
+const reviewing = globalThis[Symbol.for('dsh-plugin-vs-gate.reviewing')] ??= new WeakSet();
+
 function apply(ctx) {
+	const seenTools = new WeakMap();
 	ctx.effect(function* () {
 		yield ctx.on('tools/pre-execute', async (exec, next) => {
-			const decision = await review(ctx, exec);
-			// Undecided means this call is not ours to judge: let the rest of the waterfall
-			// decide, exactly as if this listener were not mounted.
-			if (decision === undefined) return next();
-			return decision;
+			if (reviewing.has(exec)) return next();
+			reviewing.add(exec);
+			try {
+				// One DSH web process can host sessions in different directories.
+				const cwd = exec.agent?.session?.header?.cwd ?? process.cwd();
+				const decision = GATED_TOOLS.has(exec.name)
+					? await review(ctx, exec, cwd)
+					: extraReview(ctx, exec, cwd, seenTools);
+				if (decision?.kind === 'deny' || decision?.kind === 'cancel') return decision;
+				// A VS acceptance must not bypass another hook. Our ask may only
+				// strengthen an allow, never replace a denial or cancellation.
+				const downstream = await next();
+				return decision?.kind === 'ask' && (!downstream || downstream.kind === 'allow') ? decision : downstream;
+			} finally {
+				reviewing.delete(exec);
+			}
 		});
 
 		yield mountVisualStudioTools(ctx);
@@ -143,13 +159,13 @@ function mountVisualStudioTools(ctx) {
 	// do things in, and the alternative is an agent with no tools until the user thinks to
 	// restart. Bounded rather than endless: after ten minutes the session has been running
 	// without an IDE, and polling a directory forever is not worth the tidiness.
-	attempt();
 	timer = setInterval(attempt, 10000);
 	giveUp = setTimeout(() => {
 		settled = true;
 		clearInterval(timer);
 		timer = undefined;
 	}, 10 * 60 * 1000);
+	attempt();
 
 	return () => {
 		clearInterval(timer);
@@ -157,24 +173,126 @@ function mountVisualStudioTools(ctx) {
 	};
 }
 
+// Extra checks are opt-in through the extension's launcher. A discovered lock
+// alone says nothing about whether a standalone user wants shell prompts.
+const SHELL_TOOLS = new Set(['bash', 'pwsh', 'shell', 'powershell', 'cmd']);
 
+function extraReview(ctx, exec, cwd, seenTools) {
+	if (!explicitBridge()) return;
+	const tool = exec.name;
+	if (SHELL_TOOLS.has(tool)) {
+		const args = exec.arguments;
+		if (typeof args?.command !== 'string') return;
+		const dir = typeof args.workdir === 'string' ? resolve(cwd, args.workdir) : cwd;
+		if (!shellWrites(args.command, cwd, dir)) return;
+		ctx.logger.warn(`vs-gate: possible workspace write via ${tool}, requesting DSH approval`);
+		return { kind: 'ask', reason: 'This command may change workspace files. Use write/edit for Visual Studio diff review.' };
+	}
 
-/**
- * The decision for one call, or undefined when this plugin has no opinion.
- */
-async function review(ctx, exec) {
-	if (!GATED_TOOLS.has(exec.name)) return undefined;
+	// Match common spellings such as apply_patch, multiEdit and mcp__server__write_file.
+	// Do not warn for every new read-only MCP server or for ordinary job tools.
+	if (!possibleFileTool(tool, exec.arguments)) return;
+	const session = exec.agent?.session ?? ctx;
+	if (!seenTools.has(session)) seenTools.set(session, new Set());
+	const seen = seenTools.get(session);
+	if (seen.has(tool)) return;
+	seen.add(tool);
+	ctx.logger.warn(`vs-gate: possible new write tool ${tool}, requesting DSH approval on first use`);
+	return { kind: 'ask', reason: `Visual Studio cannot preview ${tool}. Use write/edit for diff review.` };
+}
 
+function possibleFileTool(tool, args) {
+	const verb = tool.split('__').at(-1).replace(/([a-z])([A-Z])/g, '$1_$2').toLowerCase().replace(/[.-]/g, '_');
+	if (/^(?:get|list|read|view|show|preview|check|search)_/.test(verb)) return false;
+	if (/^(?:apply_(?:diff|patch)|multi_?edit|patch|write|edit|str_replace)$/.test(verb)) return true;
+	// DSH's todo_write, and e.g. an MCP delete_issue, do not edit files.
+	const file = /(?:^|_)(?:files?|path|directory|document|code|text|content|workspace)(?:_|$)/.test(verb)
+		|| typeof args?.file_path === 'string' || typeof args?.path === 'string';
+	return file && /(?:^|_)(?:write|overwrite|append|edit|patch|replace|delete|remove|rename|move|copy|save|create|update)(?:_|$)/.test(verb);
+}
+
+// Recognise explicit file operations only. This is not a shell interpreter:
+// scripts, aliases and computed paths remain subject to DSH's own policies.
+function shellWrites(command, cwd, dir, depth = 0) {
+	const writes = (path) => {
+		if (!path || /^(?:nul:?|\$null|\/dev\/null|&\d+)$/i.test(path)) return false;
+		const target = relative(cwd, resolve(dir, path.replaceAll('\\', '/')));
+		return !isAbsolute(target) && !/^\.\.(?:[\\/]|$)/.test(target)
+			&& !/(?:^|[\\/])(?:bin|obj)(?:[\\/]|$)/i.test(target);
+	};
+	// Keep quoted paths together and avoid treating echo "rm file" or 2>&1
+	// as writes. Inspect each pipeline stage and each chained command separately.
+	const tokens = command.match(/"[^"]*"|'[^']*'|#[^\n]*|>&\d+|>>?|[;|&\r\n]|[^\s;|&>"']+/g) ?? [];
+	let words = [];
+	for (let i = 0; i <= tokens.length; i++) {
+		const token = tokens[i];
+		if (!token || /^[;|&\r\n]$/.test(token)) {
+			if (words.length && writesFiles(words, writes, cwd, dir, depth)) return true;
+			if (/^(?:cd|set-location)$/i.test(words[0]) && words[1]) dir = resolve(dir, words.at(-1));
+			words = [];
+		} else if (token === '>' || token === '>>') {
+			if (writes(unquote(tokens[++i]))) return true;
+		} else if (!token.startsWith('>&') && !token.startsWith('#')) {
+			words.push(unquote(token));
+		}
+	}
+	return false;
+}
+
+function unquote(token) {
+	return token?.replace(/^(['"])(.*)\1$/s, '$2');
+}
+
+function writesFiles([command, ...args], writes, cwd, dir, depth) {
+	const verb = command.split(/[\\/]/).at(-1).toLowerCase().replace(/\.exe$/, '');
+	const lower = args.map(arg => arg.toLowerCase());
+	if (/^\[(?:System\.)?IO\.File\]::(?:WriteAll(?:Text|Lines|Bytes)|AppendAll(?:Text|Lines)|Delete)\($/i.test(command)) {
+		return writes(args[0]);
+	}
+	if (/^(?:bash|sh|cmd|powershell|pwsh)$/.test(verb) && depth < 3) {
+		const index = lower.findIndex(arg => /^(?:-l?c|-command|\/[ck])$/.test(arg));
+		return index >= 0 && shellWrites(args.slice(index + 1).join(' '), cwd, dir, depth + 1);
+	}
+	if (verb === 'git') {
+		const offset = args[0] === '-C' ? 2 : 0;
+		const action = lower[offset];
+		const separator = args.indexOf('--');
+		if (action === 'checkout' && separator < 0) return false;
+		const files = args.slice(separator < 0 ? offset + 1 : separator + 1);
+		return /^(?:checkout|restore|rm|mv)$/.test(action)
+			&& files.some(arg => !arg.startsWith('-') && writes(offset ? resolve(dir, args[1], arg) : arg));
+	}
+	const operands = args.filter((arg, i) => !arg.startsWith('-') && !/^\/[a-z]$/i.test(arg)
+		&& !/^-(?:encoding|value|itemtype|type|width)$/.test(lower[i - 1]));
+	if (verb === 'sed') {
+		if (!args.some(arg => /^-(?:[Enr]*i|-in-place)/.test(arg))) return false;
+		return operands.slice(1).some(writes);
+	}
+	if (/^(?:set-content|add-content|out-file|tee-object|new-item|sc|ac)$/.test(verb)) {
+		const index = lower.findIndex(arg => /^-(?:literalpath|path|filepath)$/.test(arg));
+		return writes(index < 0 ? operands[0] : args[index + 1]);
+	}
+	if (/^(?:copy-item|copy|cp|cpi)$/.test(verb)) {
+		const index = lower.findIndex(arg => arg === '-destination' || arg === '-t');
+		return writes(index < 0 ? operands.at(-1) : args[index + 1]);
+	}
+	return /^(?:move-item|move|mv|mi|rename-item|ren|remove-item|rm|ri|del|erase|clear-content|tee)$/.test(verb)
+		&& operands.some(writes);
+}
+
+/** The decision for one call, or undefined when this plugin has no opinion. */
+async function review(ctx, exec, cwd) {
 	const args = exec.arguments;
 	if (args === null || typeof args !== 'object') return undefined;
 
 	// `str_replace_editor` addresses its target as `path`; `write` and `edit` use `file_path`.
-	const filePath = typeof args.file_path === 'string' ? args.file_path : args.path;
-	if (typeof filePath !== 'string' || filePath.length === 0) return undefined;
+	const path = exec.name === 'str_replace_editor' ? args.path : args.file_path;
+	if (typeof path !== 'string' || path.length === 0) return undefined;
+	const filePath = resolve(cwd, path);
 
 	if (exec.name === 'str_replace_editor' && READ_ONLY_COMMANDS.has(args.command)) return undefined;
 
-	const candidates = bridgeCandidates();
+	const candidates = bridgeCandidates(cwd);
 	if (candidates.length === 0) {
 		// No Visual Studio is reachable. Mounted by the extension, this cannot happen; found
 		// through a lock file, it means no instance is open. Either way this plugin's whole
@@ -185,21 +303,26 @@ async function review(ctx, exec) {
 		return undefined;
 	}
 
-	// Read the file the tool is about to change. Failure here is not fatal: a file that
-	// does not exist yet is the normal case for a create, and the proposal is still worth
-	// showing against empty content.
+	// Only a missing file can safely be shown as a new file.
 	let current = '';
 	try {
-		current = readFileSync(filePath, 'utf8');
-	} catch {
-		current = '';
+		current = new TextDecoder('utf-8', { fatal: true }).decode(readFileSync(filePath));
+	} catch (error) {
+		if (error.code !== 'ENOENT') {
+			ctx.logger.warn(`vs-gate: cannot read file for review (${error.code})`);
+			return candidates[0].expected ? UNAVAILABLE : undefined;
+		}
 	}
 
 	const proposed = rebuild(exec.name, args, current);
 	if (proposed === undefined) {
-		// This plugin cannot describe the change faithfully. Saying nothing and letting the
-		// harness ask is strictly better than showing a diff the reviewer might approve
-		// without seeing the real edit.
+		// DSH itself refuses empty, unmatched or ambiguous edits. A new editor
+		// command, on the other hand, might write in a way we cannot preview.
+		if (candidates[0].expected && exec.name === 'str_replace_editor'
+			&& !['create', 'str_replace', 'insert'].includes(args.command)) {
+			ctx.logger.warn('vs-gate: unknown str_replace_editor command, requesting DSH approval');
+			return UNAVAILABLE;
+		}
 		return undefined;
 	}
 
@@ -209,7 +332,7 @@ async function review(ctx, exec) {
 		newContents: proposed,
 		toolName: exec.name,
 		callId: exec.callId,
-		cwd: process.cwd()
+		cwd
 	};
 
 	// Try each candidate until one answers. Discovery cannot test liveness without a
@@ -218,11 +341,20 @@ async function review(ctx, exec) {
 	// worth deleting to stay correct.
 	let lastError;
 	for (const target of candidates) {
+		if (exec.signal?.aborted) return { kind: 'cancel' };
 		try {
 			const verdict = await ask(target, payload, exec.signal);
-			if (verdict.accept === true) return { kind: 'allow' };
-			return { kind: 'deny', reason: verdict.reason || 'Rejected in the Visual Studio diff' };
+			// The bridge's "ask" means this workspace is not its own. It is
+			// neither a rejection nor a request to force an approval prompt.
+			if (verdict?.ask === true && verdict.accept === undefined) return undefined;
+			if (typeof verdict?.accept !== 'boolean' || verdict.ask !== undefined) {
+				throw new Error('invalid /permission verdict');
+			}
+			if (verdict.accept) return undefined;
+			const reason = typeof verdict.reason === 'string' && verdict.reason.trim();
+			return { kind: 'deny', reason: reason || 'Rejected in the Visual Studio diff' };
 		} catch (error) {
+			if (exec.signal?.aborted) return { kind: 'cancel' };
 			lastError = error;
 		}
 	}
@@ -254,7 +386,8 @@ function rebuild(tool, args, current) {
 	}
 
 	if (tool === 'str_replace_editor') {
-		const command = typeof args.command === 'string' ? args.command : 'str_replace';
+		// Unlike edit, this tool uses readText/writeText and retains raw CRLF.
+		const command = args.command;
 
 		if (command === 'create') {
 			// `create` refuses to overwrite, so the result is exactly `file_text`.
@@ -262,14 +395,17 @@ function rebuild(tool, args, current) {
 		}
 
 		if (command === 'str_replace') {
-			const replacement = args.new_str === undefined || args.new_str === null ? '' : args.new_str;
-			return applyLiteral(current, args.old_str, replacement, args.replace_all === true);
+			if (typeof args.old_str !== 'string' || !args.old_str || args.new_str === null) return undefined;
+			const pieces = current.split(args.old_str);
+			return pieces.length === 2 ? pieces.join(args.new_str ?? '') : undefined;
 		}
 
 		if (command === 'insert') {
-			if (typeof args.insert_line !== 'number') return undefined;
-			const text = args.new_str === undefined || args.new_str === null ? '' : args.new_str;
-			return applyInsert(current, args.insert_line, text);
+			const lines = current.split('\n');
+			const at = args.insert_line;
+			if (!Number.isInteger(at) || at < 0 || at > lines.length || typeof args.new_str !== 'string') return undefined;
+			lines.splice(at, 0, args.new_str);
+			return lines.join('\n');
 		}
 
 		return undefined;
@@ -319,32 +455,18 @@ function applyLiteral(current, oldText, newText, replaceAll) {
 	// nothing; there is no change to review.
 	if (!replaceAll && occurrences > 1) return undefined;
 
-	return restoreLineEndings(body.replaceAll(oldNorm, newNorm), crlf);
-}
-
-/** Insert text after a line, matching how the harness applies `insert_line`. */
-function applyInsert(current, insertLine, text) {
-	if (insertLine < 0) return undefined;
-
-	const crlf = usesCrlf(current);
-	const body = toLf(current);
-	const owner = toLf(text);
-
-	const endsWithNewline = body.endsWith('\n');
-	const core = endsWithNewline ? body.slice(0, -1) : body;
-
-	// The trailing newline is not a line of its own; splitting without accounting for it
-	// pushes the inserted text past the end of the file.
-	const lines = core.length === 0 ? [] : core.split('\n');
-	if (insertLine > lines.length) return undefined;
-
-	const at = Math.min(insertLine, lines.length);
-	const rebuilt = [...lines.slice(0, at), owner, ...lines.slice(at)];
-	const joined = rebuilt.join('\n') + (endsWithNewline ? '\n' : '');
-	return restoreLineEndings(joined, crlf);
+	return restoreLineEndings(body.split(oldNorm).join(newNorm), crlf);
 }
 
 // --- finding the bridge ----------------------------------------------------------
+
+function explicitBridge() {
+	const port = Number(process.env.DSH_VS_BRIDGE_PORT);
+	const token = process.env.DSH_VS_BRIDGE_TOKEN;
+	if (Number.isInteger(port) && port > 0 && port <= 65535 && token?.trim()) {
+		return { port, token, expected: true };
+	}
+}
 
 /**
  * Every bridge worth trying, best first. Empty means no Visual Studio is reachable.
@@ -360,13 +482,9 @@ function applyInsert(current, insertLine, text) {
  *   launched the session - only for Visual Studio to be open, because that is where the
  *   window comes from.
  */
-function bridgeCandidates() {
-	const port = Number(process.env.DSH_VS_BRIDGE_PORT);
-	const token = process.env.DSH_VS_BRIDGE_TOKEN;
-	if (Number.isInteger(port) && port > 0 && typeof token === 'string' && token.length > 0) {
-		return [{ port, token, expected: true }];
-	}
-	return scanLockFiles();
+function bridgeCandidates(cwd = process.cwd()) {
+	const target = explicitBridge();
+	return target ? [target] : scanLockFiles(cwd);
 }
 
 /**
@@ -379,7 +497,7 @@ function bridgeCandidates() {
  * behind by a Visual Studio that has since closed costs one refused connection and nothing
  * else, which is why nothing needs to clean them up for this to stay correct.
  */
-function scanLockFiles() {
+function scanLockFiles(sessionDir) {
 	const base = process.env.LOCALAPPDATA;
 	if (typeof base !== 'string' || base.length === 0) return [];
 
@@ -393,7 +511,7 @@ function scanLockFiles() {
 		return [];
 	}
 
-	const cwd = normalise(process.cwd());
+	const cwd = normalise(sessionDir);
 	const found = [];
 	for (const entry of names) {
 		try {
@@ -463,6 +581,7 @@ function ask(target, payload, signal) {
 			}
 		}, (res) => {
 			const chunks = [];
+			res.on('error', rejectPromise);
 			res.on('data', (chunk) => chunks.push(chunk));
 			res.on('end', () => {
 				const text = Buffer.concat(chunks).toString('utf8');
@@ -472,8 +591,8 @@ function ask(target, payload, signal) {
 				}
 				try {
 					resolvePromise(JSON.parse(text));
-				} catch (error) {
-					rejectPromise(new Error(`bridge answer was not JSON: ${error?.message ?? error}`));
+				} catch {
+					rejectPromise(new Error('bridge answer was not JSON'));
 				}
 			});
 		});

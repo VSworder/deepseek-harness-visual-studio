@@ -37,14 +37,12 @@ namespace DeepSeekHarness.Bridge
         public Func<PermissionRequest, Task<PermissionDecision>> PermissionHandler { get; set; }
 
         /// <summary>
-        /// Supplies the IDE tools. Called per request so tools can appear and disappear with
-        /// the solution; implementations run on the UI thread <see cref="ToolInvoker"/> provides.
+        /// Supplies the IDE tools for each request. Discovery runs off the UI thread.
         /// </summary>
         public Func<IIdeTool[]> ToolProvider { get; set; }
 
         /// <summary>
-        /// Runs one tool invocation on the UI thread. Without it, tool calls are refused
-        /// rather than run off-thread, because every tool touches Visual Studio state.
+        /// Dispatches a tool to the host, which handles IDE thread affinity.
         /// </summary>
         public Func<IIdeTool, IReadOnlyDictionary<string, string>, string> ToolInvoker { get; set; }
 
@@ -238,7 +236,9 @@ namespace DeepSeekHarness.Bridge
                 decision = PermissionDecision.DeclineToGate("handler failed");
             }
 
-            await WriteJsonAsync(context, 200, decision.ToJson()).ConfigureAwait(false);
+            // The workspace mismatch above is a deliberate hand-off. Once
+            // ownership is established, a missing verdict is a failed review.
+            await WriteJsonAsync(context, decision.Ask ? 503 : 200, decision.ToJson()).ConfigureAwait(false);
         }
 
         private bool IsAuthorized(HttpListenerRequest request)
