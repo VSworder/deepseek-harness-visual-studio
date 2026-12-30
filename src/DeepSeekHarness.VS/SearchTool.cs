@@ -26,14 +26,14 @@ namespace DeepSeekHarness.VS
         public virtual string Name => Operation == SourceOperation.Outline ? "get_document_symbols" : Operation == SourceOperation.References ? "find_references" : "find_symbols";
 
         public virtual string Description => Operation == SourceOperation.Outline
-            ? "Before editing a loaded C# or VB document, inspect its types and members in source order, " +
-              "including unsaved edits. Use exact project for a linked file. Check warnings and truncated."
+            ? "Inspect types and members of a loaded C# or VB document (including unsaved edits) or indexed C++ file. " +
+              "Use exact project for a linked file. Check warnings and truncated."
             : Operation == SourceOperation.References
-            ? "Before changing a C# or VB symbol, find its semantic references in the open solution. " +
+            ? "Before changing a C#, VB or C++ symbol, find its semantic references in the open solution. " +
               "Use a declaration or usage at file, line and column (1-based UTF-16). Specify project " +
               "for linked documents. Returns up to 200 source references, excluding declarations. " +
-              "Check warnings and truncated."
-            : "Before editing a C# or VB type or member, find its declarations by exact short name " +
+              "For C++, start on an indexed declaration if the usage is ambiguous. Check warnings and truncated."
+            : "Find C# and VB (default) or indexed C++ (language=cpp) declarations by exact short name " +
               "in the open solution. Optionally restrict by project. Returns up to 200 locations " +
               "with signatures and 1-based UTF-16 positions for find_references. Check warnings and truncated.";
 
@@ -69,6 +69,6 @@ namespace DeepSeekHarness.VS
         public override string Description => (Operation == SourceOperation.Navigate
             ? "Show the user a declaration, usage or diagnostic in the VS editor at a 1-based line and UTF-16 column. "
             : "Open a source document in the VS editor when the user wants to view the file. ") +
-            "Changes editor focus. Loaded C# and VB documents only. Specify project for linked files.";
+            "Changes editor focus. Loaded C#, VB and C++ project documents only. Specify project for linked files.";
     }
 }

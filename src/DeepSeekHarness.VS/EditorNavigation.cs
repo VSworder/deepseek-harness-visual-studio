@@ -36,6 +36,14 @@ namespace DeepSeekHarness.VS
                                StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("The document or solution changed. Refresh the location and retry.");
             token.ThrowIfCancellationRequested();
+            return Open(services, path, document.Project.Solution.FilePath, document.Project.Name, query);
+        }
+
+        internal static string Open(IServiceProvider services, string path, string solution, string project, SearchQuery query)
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            bool move = query.Line > 0;
+            int line = query.Line - 1, column = query.Column - 1;
             // Only use the workspace's path and a text view. Never invoke a shell,
             // a custom designer or a user-provided editor command.
             VsShellUtilities.OpenDocument(services, path, VSConstants.LOGVIEWID_TextView,
@@ -55,7 +63,7 @@ namespace DeepSeekHarness.VS
                 throw new InvalidOperationException("The editor did not reach the requested position.");
             return new JavaScriptSerializer().Serialize(new
             {
-                solution = document.Project.Solution.FilePath, file = path, project = document.Project.Name,
+                solution, file = path, project,
                 line = actualLine + 1, column = actualColumn + 1
             });
         }

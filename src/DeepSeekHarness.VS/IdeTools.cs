@@ -1,295 +1,121 @@
 using System;
 using System.Collections.Generic;
-using System.Text;
+using System.Diagnostics;
 using DeepSeekHarness.Bridge;
+using Microsoft.VisualStudio;
 using Microsoft.VisualStudio.Shell;
 using Microsoft.VisualStudio.Shell.Interop;
-using Microsoft.VisualStudio.TextManager.Interop;
 
 namespace DeepSeekHarness.VS
 {
-    /// <summary>
-    /// Reports which IDE, workspace and process the bridge is attached to.
-    /// </summary>
-    /// <remarks>
-    /// The "am I wired up?" tool. The agent cannot otherwise tell whether its edits are
-    /// landing in the project the user is looking at, and describing the far end makes an
-    /// integration much easier to debug.
-    /// </remarks>
     internal sealed class EnvironmentTool : IIdeTool
     {
-        private readonly IServiceProvider _serviceProvider;
+        private readonly IServiceProvider _services;
         private readonly IWorkspaceMatcher _matcher;
 
-        public EnvironmentTool(IServiceProvider serviceProvider, IWorkspaceMatcher matcher)
+        public EnvironmentTool(IServiceProvider services, IWorkspaceMatcher matcher)
         {
-            _serviceProvider = serviceProvider;
+            _services = services;
             _matcher = matcher;
         }
 
-        public string Name { get { return "get_environment"; } }
-
-        public string Description
-        {
-            get
-            {
-                return "Report the Visual Studio instance and workspace this session is attached to: " +
-                       "solution path, workspace folder, process id. Use it to confirm that edits are " +
-                       "landing in the project you are working on.";
-            }
-        }
-
-        public string InputSchemaJson { get { return ToolSchema.None(); } }
+        public string Name => "get_environment";
+        public string Description =>
+            "Verify the connected Visual Studio instance before editing. Returns JSON with ide, pid, " +
+            "solution, folder, workspaceFolders, warnings and truncated. A missing solution is null.";
+        public string InputSchemaJson => ToolSchema.None();
 
         public string Invoke(IReadOnlyDictionary<string, string> arguments)
         {
             ThreadHelper.ThrowIfNotOnUIThread();
-
-            var report = new StringBuilder();
-            report.AppendLine("Visual Studio");
-
+            var warnings = new List<string>();
+            string solution = null, folder = null;
             try
             {
-                var solution = _serviceProvider.GetService(typeof(SVsSolution)) as IVsSolution;
-                string directory, file, userOptions;
-                if (solution != null &&
-                    solution.GetSolutionInfo(out directory, out file, out userOptions) >= 0)
-                {
-                    report.AppendLine("  solution : " + (string.IsNullOrEmpty(file) ? "(none open)" : file));
-                    report.AppendLine("  folder   : " + (directory ?? "(unknown)"));
-                }
-                else
-                {
-                    report.AppendLine("  solution : (unavailable)");
-                }
+                var service = _services.GetService(typeof(SVsSolution)) as IVsSolution
+                    ?? throw new InvalidOperationException("The Visual Studio solution service is unavailable.");
+                ErrorHandler.ThrowOnFailure(service.GetSolutionInfo(out var directory, out var file, out _));
+                solution = file;
+                folder = directory;
             }
-            catch (Exception ex)
-            {
-                report.AppendLine("  solution : (error: " + ex.Message + ")");
-            }
+            catch (Exception ex) { warnings.Add("Cannot read the current solution. " + ex.Message); }
 
-            report.AppendLine("  process  : " + System.Diagnostics.Process.GetCurrentProcess().Id);
-
-            var folders = new List<string>(_matcher.WorkspaceFolders);
-            report.AppendLine("  workspace: " + (folders.Count > 0 ? string.Join("; ", folders.ToArray()) : "(none)"));
-
-            return report.ToString().TrimEnd();
+            using (var process = Process.GetCurrentProcess())
+                return EditorReports.Environment(solution, folder, process.Id, _matcher.WorkspaceFolders, warnings);
         }
     }
 
-    /// <summary>
-    /// Lists the files open in the editor, flagging the one the user is looking at.
-    /// </summary>
-    /// <remarks>
-    /// Cheap orientation in a large solution: "what is the user working on right now",
-    /// without walking directories or guessing from recent edits.
-    ///
-    /// The active document is identified through the selection container, which reports the
-    /// hierarchy and item id of the focused window; the running document table then maps
-    /// that back to a file. That avoids the newer editor API, which lives in NuGet packages
-    /// this extension deliberately does not take.
-    /// </remarks>
     internal sealed class OpenFilesTool : IIdeTool
     {
-        private readonly IServiceProvider _serviceProvider;
+        private readonly IServiceProvider _services;
 
-        public OpenFilesTool(IServiceProvider serviceProvider)
-        {
-            _serviceProvider = serviceProvider;
-        }
+        public OpenFilesTool(IServiceProvider services) { _services = services; }
 
-        public string Name { get { return "get_open_files"; } }
-
-        public string Description
-        {
-            get
-            {
-                return "List the files currently open in the Visual Studio editor, marking the active one. " +
-                       "Use it to orient yourself in a large solution without listing directories.";
-            }
-        }
-
-        public string InputSchemaJson { get { return ToolSchema.None(); } }
+        public string Name => "get_open_files";
+        public string Description =>
+            "List open Visual Studio documents as JSON. activeFile is first when known. Each files entry " +
+            "has file and active. Check warnings and truncated. Returns up to 200 documents.";
+        public string InputSchemaJson => ToolSchema.None();
 
         public string Invoke(IReadOnlyDictionary<string, string> arguments)
         {
             ThreadHelper.ThrowIfNotOnUIThread();
-
-            var activePath = FindActiveDocumentPath();
-            var rdt = _serviceProvider.GetService(typeof(SVsRunningDocumentTable)) as IVsRunningDocumentTable;
-
-            if (rdt == null)
-                return activePath == null
-                    ? "No active document: " + (ActiveEditor.LastFailure ?? "unknown reason")
-                    : "Active: " + activePath;
-
-            IEnumRunningDocuments enumerator;
-            if (rdt.GetRunningDocumentsEnum(out enumerator) != 0 || enumerator == null)
-                return activePath == null ? "No documents are open." : "Active: " + activePath;
-
-            var open = new List<string>();
-            var cookies = new uint[16];
-            uint fetched;
-
-            // S_FALSE means a partial batch. That is the only batch in a
-            // typical editor with fewer than sixteen documents open.
-            while (true)
-            {
-                Microsoft.VisualStudio.ErrorHandler.ThrowOnFailure(
-                    enumerator.Next((uint)cookies.Length, cookies, out fetched));
-                for (var i = 0u; i < fetched; i++)
-                {
-                    uint flags, readLocks, editLocks;
-                    string moniker;
-                    IVsHierarchy hierarchy;
-                    uint itemId;
-                    IntPtr docData;
-                    if (rdt.GetDocumentInfo(cookies[i], out flags, out readLocks, out editLocks,
-                                            out moniker, out hierarchy, out itemId, out docData) != 0)
-                        continue;
-
-                    if (docData != IntPtr.Zero) System.Runtime.InteropServices.Marshal.Release(docData);
-                    if (string.IsNullOrEmpty(moniker)) continue;
-
-                    var line = (string.Equals(moniker, activePath, StringComparison.OrdinalIgnoreCase) ? "* " : "  ") + moniker;
-                    if (!open.Contains(line)) open.Add(line);
-                }
-
-                if (fetched < cookies.Length) break;
-            }
-
-            if (open.Count == 0) return "No documents are open.";
-
-            var report = new StringBuilder();
-            report.AppendLine(open.Count + " open document(s) (* = active):");
-            foreach (var line in open) report.AppendLine(line);
-            return report.ToString().TrimEnd();
-        }
-
-        /// <summary>
-        /// File path of the focused document, or null. Read from the selection container's
-        /// hierarchy and item id, then resolved to a moniker.
-        /// </summary>
-        private string FindActiveDocumentPath()
-        {
+            var warnings = new List<string>();
+            string active = null;
             try
             {
-                var monitorSelection = _serviceProvider.GetService(typeof(SVsShellMonitorSelection)) as IVsMonitorSelection;
-                if (monitorSelection == null) return null;
-
-                IntPtr hierarchyPointer;
-                uint itemId;
-                IVsMultiItemSelect multiSelect;
-                IntPtr selectionContainer;
-
-                if (monitorSelection.GetCurrentSelection(out hierarchyPointer, out itemId, out multiSelect, out selectionContainer) != 0)
-                    return null;
-
-                if (selectionContainer != IntPtr.Zero)
-                    System.Runtime.InteropServices.Marshal.Release(selectionContainer);
-                if (hierarchyPointer == IntPtr.Zero) return null;
-
-                try
+                // Use the document frame. The selected hierarchy item may instead
+                // be a project or folder selected in Solution Explorer.
+                var monitor = _services.GetService(typeof(SVsShellMonitorSelection)) as IVsMonitorSelection
+                    ?? throw new InvalidOperationException("Visual Studio selection monitoring is unavailable.");
+                ErrorHandler.ThrowOnFailure(monitor.GetCurrentElementValue(
+                    (uint)VSConstants.VSSELELEMID.SEID_DocumentFrame, out var current));
+                if (current is IVsWindowFrame frame)
                 {
-                    var hierarchy = System.Runtime.InteropServices.Marshal.GetObjectForIUnknown(hierarchyPointer) as IVsHierarchy;
-                    if (hierarchy == null) return null;
-
-                    string name;
-                    if (hierarchy.GetCanonicalName(itemId, out name) != 0) return null;
-
-                    return string.IsNullOrEmpty(name) ? null : name;
-                }
-                finally
-                {
-                    System.Runtime.InteropServices.Marshal.Release(hierarchyPointer);
+                    ErrorHandler.ThrowOnFailure(frame.GetProperty((int)__VSFPROPID.VSFPROPID_pszMkDocument, out var path));
+                    active = path as string;
                 }
             }
-            catch (Exception)
+            catch (Exception ex) { warnings.Add("Cannot identify the active document. " + ex.Message); }
+
+            var files = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            try { Collect(files, warnings); }
+            catch (Exception ex) { warnings.Add("Cannot list all open documents. " + ex.Message); }
+            return EditorReports.OpenFiles(active, files, warnings);
+        }
+
+        private void Collect(HashSet<string> files, List<string> warnings)
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            var table = _services.GetService(typeof(SVsRunningDocumentTable)) as IVsRunningDocumentTable
+                ?? throw new InvalidOperationException("The running document table is unavailable.");
+            if (!(table is IVsRunningDocumentTable4 documents))
+                throw new InvalidOperationException("The document table does not expose document paths.");
+            ErrorHandler.ThrowOnFailure(table.GetRunningDocumentsEnum(out var enumerator));
+            if (enumerator == null) throw new InvalidOperationException("No document enumerator was returned.");
+
+            var cookies = new uint[16];
+            bool skipped = false;
+            while (true)
             {
-                return null;
+                // S_FALSE is a valid final batch, including the common case of <16 tabs.
+                ErrorHandler.ThrowOnFailure(enumerator.Next((uint)cookies.Length, cookies, out var count));
+                for (int i = 0; i < count; i++)
+                {
+                    try
+                    {
+                        var path = documents.GetDocumentMoniker(cookies[i]);
+                        if (!string.IsNullOrWhiteSpace(path)) files.Add(path);
+                    }
+                    catch (Exception ex)
+                    {
+                        if (!skipped) warnings.Add("Could not read some document paths. " + ex.Message);
+                        skipped = true;
+                    }
+                    if (files.Count > EditorReports.MaxPaths) return;
+                }
+                if (count < cookies.Length) return;
             }
         }
     }
-
-    /// <summary>
-    /// Shared lookup for "the editor the user is looking at", used by more than one tool.
-    /// </summary>
-    internal static class ActiveEditor
-    {
-        /// <summary>
-        /// Resolves the active text view and its file path. The path comes from the window
-        /// frame, so a buffer that was never saved still reports where it belongs.
-        /// </summary>
-        public static IVsTextView Find(IServiceProvider serviceProvider, out string filePath)
-        {
-            filePath = null;
-
-            try
-            {
-                var textManager = serviceProvider.GetService(typeof(SVsTextManager)) as IVsTextManager;
-                if (textManager == null)
-                {
-                    LastFailure = "SVsTextManager is unavailable to this package";
-                    return null;
-                }
-
-                // fMustHaveFocus = 0 is the whole point. The agent is told about a selection
-                // while the user is typing in the terminal, so the editor never has focus at
-                // the moment this runs. Asking for "the last active view" instead of "the
-                // focused view" is what makes the tool work at all; asking for focus returns
-                // the terminal's frame and no text view.
-                IVsTextView view;
-                var hr = textManager.GetActiveView(0, null, out view);
-                if (hr != 0 || view == null)
-                {
-                    LastFailure = "no active text view (0x" + hr.ToString("x8") +
-                                  "); open a file in the editor and click in it once";
-                    return null;
-                }
-
-                filePath = ResolvePath(view);
-                LastFailure = null;
-                return view;
-            }
-            catch (Exception ex)
-            {
-                LastFailure = "resolution threw: " + ex.GetType().Name + ": " + ex.Message;
-                return null;
-            }
-        }
-
-        /// <summary>
-        /// File path behind a text view, or null. The view exposes its buffer, and the running
-        /// document table maps that buffer back to a moniker.
-        /// </summary>
-        private static string ResolvePath(IVsTextView view)
-        {
-            try
-            {
-                IVsTextLines buffer;
-                if (view.GetBuffer(out buffer) != 0 || buffer == null) return null;
-
-                var provider = buffer as IVsUserData;
-                if (provider == null) return null;
-
-                var key = typeof(IVsUserData).GUID;
-                object moniker;
-                if (provider.GetData(ref key, out moniker) != 0) return null;
-
-                return moniker as string;
-            }
-            catch (Exception)
-            {
-                return null;
-            }
-        }
-        /// <summary>
-        /// Why the last <see cref="Find"/> returned nothing, for the tool to report.
-        /// </summary>
-        /// <remarks>
-        /// Added after both editor tools returned the same unhelpful "no active editor" text.
-        /// The resolution has four failure points and they need different fixes, so the tool
-        /// now says which one fired instead of collapsing them into one message.
-        /// </remarks>
-        public static string LastFailure { get; private set; }    }
 }

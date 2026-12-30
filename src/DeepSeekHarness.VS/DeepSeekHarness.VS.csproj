@@ -6,6 +6,9 @@
     <RootNamespace>DeepSeekHarness.VS</RootNamespace>
     <UseWPF>true</UseWPF>
     <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
+    <!-- Keep the local PDB path out of the PE CodeView record in shipped DLLs. -->
+    <DebugType Condition="'$(Configuration)' == 'Release'">none</DebugType>
+    <DebugSymbols Condition="'$(Configuration)' == 'Release'">false</DebugSymbols>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
 
     <!-- The VSIX manifest references this project's pkgdef output, so package
@@ -97,6 +100,27 @@
     </Reference>
     <Reference Include="System.Collections.Immutable">
       <HintPath>$(VsPublicAssemblies)\System.Collections.Immutable.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Microsoft.VisualStudio.TestWindow.Interfaces">
+      <HintPath>$(VsInstallRoot)\Common7\IDE\CommonExtensions\Microsoft\TestWindow\Microsoft.VisualStudio.TestWindow.Interfaces.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <!-- Embed only the COM types in use. A VS installation without the C++
+         workload must still be able to load the package and all other tools. -->
+    <Reference Include="Microsoft.VisualStudio.CppSvc.Internal">
+      <HintPath>$(CppInstallRoot)\Common7\IDE\PrivateAssemblies\Microsoft.VisualStudio.CppSvc.Internal.dll</HintPath>
+      <EmbedInteropTypes>true</EmbedInteropTypes>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Microsoft.VisualStudio.CodeStore.Internal">
+      <HintPath>$(CppInstallRoot)\Common7\IDE\PrivateAssemblies\Microsoft.VisualStudio.CodeStore.Internal.dll</HintPath>
+      <EmbedInteropTypes>true</EmbedInteropTypes>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Microsoft.VisualStudio.VC.Interfaces">
+      <HintPath>$(CppInstallRoot)\Common7\IDE\PublicAssemblies\Microsoft.VisualStudio.VC.Interfaces.dll</HintPath>
+      <EmbedInteropTypes>true</EmbedInteropTypes>
       <Private>false</Private>
     </Reference>
     <Reference Include="System.ComponentModel.Composition" />

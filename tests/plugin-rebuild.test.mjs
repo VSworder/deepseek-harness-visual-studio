@@ -76,7 +76,9 @@ async function loadListener(warnings = []) {
 /** Runs one review against a loopback bridge that records payloads and answers `verdict`. */
 async function review(listener, toolName, args, verdict = { accept: true }, downstream = { kind: 'allow' }, agent) {
   const received = [];
+  let reviewMode;
   const server = createServer((req, res) => {
+    reviewMode = req.headers['x-dsh-vs-review'];
     let raw = '';
     req.setEncoding('utf8');
     req.on('data', (chunk) => { raw += chunk; });
@@ -103,7 +105,7 @@ async function review(listener, toolName, args, verdict = { accept: true }, down
     delete process.env.DSH_VS_BRIDGE_TOKEN;
   }
 
-  return { decision, payload: received.length > 0 ? JSON.parse(received[0]) : null, count: received.length };
+  return { decision, payload: received.length > 0 ? JSON.parse(received[0]) : null, count: received.length, reviewMode };
 }
 
 function fileWith(contents) {
@@ -121,6 +123,7 @@ const listener = await loadListener(warnings);
   const path = fileWith('old\n');
   const r = await review(listener, 'write', { file_path: path, content: 'brand new\n' });
   check('write: accepted', r.decision.kind, 'allow');
+  check('write: continues DSH approval after review', r.reviewMode, 'continue-v1');
   check('write: proposed bytes', r.payload.newContents, 'brand new\n');
   check('write: current bytes', r.payload.currentContents, 'old\n');
 }

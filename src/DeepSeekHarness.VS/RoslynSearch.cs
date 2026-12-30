@@ -21,6 +21,7 @@ namespace DeepSeekHarness.VS
             bool fileOnly = operation == SourceOperation.Open || operation == SourceOperation.Outline;
             var query = SearchQuery.Parse(operation != SourceOperation.Declarations, arguments, fileOnly);
             await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync(token);
+            if (query.Cpp) return await CppSearch.RunAsync(services, operation, query, token);
             var model = services.GetService(typeof(SComponentModel)) as IComponentModel;
             var workspace = model?.GetService<VisualStudioWorkspace>();
             if (workspace == null)

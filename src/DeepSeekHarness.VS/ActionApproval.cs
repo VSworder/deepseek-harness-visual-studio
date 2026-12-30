@@ -10,7 +10,7 @@ namespace DeepSeekHarness.VS
     // DSH gate plugins. Never treat discovery or a valid token as consent.
     internal static class ActionApproval
     {
-        public static async Task<bool> ShowAsync(bool tests, string solution, string configuration,
+        public static async Task<bool> ShowAsync(bool tests, bool explorer, string solution, string configuration,
             int seconds, CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
@@ -24,7 +24,8 @@ namespace DeepSeekHarness.VS
             var panel = new StackPanel { Margin = new Thickness(20) };
             var heading = new TextBlock
             {
-                Text = tests ? "Run dotnet test --no-restore on this solution?" : "Build in Visual Studio using " + configuration + "?",
+                Text = explorer ? "Run all tests in Visual Studio Test Explorer using " + configuration + "?"
+                    : tests ? "Run dotnet test --no-restore on this solution?" : "Build in Visual Studio using " + configuration + "?",
                 FontSize = 16, FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap
             };
             panel.Children.Add(heading);
@@ -36,6 +37,7 @@ namespace DeepSeekHarness.VS
             {
                 Text = "This can execute project code and write files with your account's permissions. " +
                        "Only allow it for trusted projects. Output is returned to the requesting client.\n\n" +
+                       (explorer ? "Cancelling or timing out stops the wait. Tests may continue in VS.\n\n" : "") +
                        "Timeout including this prompt: " + seconds + " seconds.",
                 TextWrapping = TextWrapping.Wrap
             });

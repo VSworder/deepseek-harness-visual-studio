@@ -2,24 +2,21 @@
 <PackageManifest Version="2.0.0" xmlns="http://schemas.microsoft.com/developer/vsx-schema/2011"
                 xmlns:d="http://schemas.microsoft.com/developer/vsx-schema-design/2011">
   <Metadata>
-    <Identity Id="DeepSeekHarness.VisualStudio" Version="0.2.5" Language="en-US" Publisher="VSworder" />
+    <Identity Id="DeepSeekHarness.VisualStudio" Version="0.3.0" Language="en-US" Publisher="VSworder" />
     <DisplayName>DeepSeek Harness for Visual Studio</DisplayName>
     <!-- The schema caps this element at 1000 characters after entity decoding, and the cap
          is on the parsed value, not on the XML. Keep it tight. -->
-    <Description xml:space="preserve">Community-built and unofficial: not affiliated with DeepSeek. Review DeepSeek Harness file edits in Visual Studio's native diff window before they touch disk.
+    <Description xml:space="preserve">Review supported DeepSeek Harness edits in Visual Studio's native diff window before DSH changes the target file. This unofficial community extension is independent of DeepSeek.
 
-Start DSH Web from the Tools menu or connect your own DSH session. Query code, diagnostics and output. Build the active solution or run dotnet test after a separate Visual Studio confirmation each time. Reject a change with feedback for the agent. Shell writes are not shown as diffs.
+Start DSH Web from the Tools menu or connect a new DSH session from your terminal. Find C#, Visual Basic and C++ declarations and references, inspect diagnostics and read output. The extension's build and test tools ask for confirmation in Visual Studio before each run. Tests can use dotnet or Test Explorer. Reject a change with feedback for the agent. Shell writes are not shown as diffs.
 
 Requires a local DeepSeek Harness installation. The optional TUI launcher is separate. The extension leaves your DSH profile unchanged.
 
-Uninstalling removes every capability, because without Visual Studio there is no bridge and no diff window. What remains is a folder under %LOCALAPPDATA%. Tools &gt; DeepSeek Harness &gt; Clean up installed files removes it, and is optional.</Description>
+Before uninstalling, you can remove the extension's runtime files with Tools &gt; DeepSeek Harness &gt; Clean up installed files.</Description>
     <MoreInfo>https://github.com/VSworder/deepseek-harness-visual-studio</MoreInfo>
     <License>LICENSE.txt</License>
     <Tags>deepseek, dsh, agent, ai, diff, llm, coding assistant</Tags>
-    <!-- The Marketplace shows a preview badge from this element. The checkbox on the
-         publisher portal only applies to extensions listed by link rather than uploaded as
-         a VSIX, so for an uploaded one this is the only place it can be set. -->
-    <Preview>true</Preview>
+    <Preview>false</Preview>
   </Metadata>
   <Installation>
     <InstallationTarget Id="Microsoft.VisualStudio.Community" Version="[17.14,18.0)">

@@ -76,13 +76,13 @@ namespace DeepSeekHarness.VS
                     IVsWindowFrame frame;
                     try
                     {
-                        // roles: left = the real file, right = the proposed content. Labels show
+                        // Both panes use staged snapshots. Labels show
                         // up on the two panes so the direction is never ambiguous.
                         frame = differenceService.OpenComparisonWindow2(
                             leftFileMoniker: leftMoniker,
                             rightFileMoniker: proposed.Path,
                             caption: caption,
-                            Tooltip: "Accept to write the change, Reject to send it back to the model",
+                            Tooltip: "Accept to continue DSH permission checks or Reject to block the change",
                             leftLabel: "Current (on disk)",
                             rightLabel: "Proposed (DeepSeek Harness)",
                             inlineLabel: null,

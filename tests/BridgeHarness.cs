@@ -10,7 +10,9 @@
 
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Threading;
+using System.Threading.Tasks;
 using DeepSeekHarness.Bridge;
 
 internal sealed class FakeTool : IIdeTool
@@ -60,6 +62,21 @@ internal static class Harness
         var matcher = new PathWorkspaceMatcher(new[] { workspaceRoot });
         var server = new BridgeServer(matcher, delegate(string message) { Console.Error.WriteLine("[bridge] " + message); });
 
+        // The DSH integration fixture uses an inert write tool. Never approve
+        // an arbitrary proposal, even in this disposable test process.
+        if (args.Length == 2 && args[1] == "--review-fixture")
+        {
+            var fixture = Path.Combine(workspaceRoot, "fixture.txt");
+            server.PermissionHandler = delegate(PermissionRequest request)
+            {
+                var expected = string.Equals(request.FilePath, fixture, StringComparison.OrdinalIgnoreCase)
+                    && request.CallId == "gate-probe" && request.NewContents == "probe";
+                Console.Error.WriteLine("[fixture] diff " + expected);
+                return Task.FromResult(expected ? PermissionDecision.Accepted()
+                    : PermissionDecision.Rejected("unexpected test proposal"));
+            };
+        }
+
         server.ToolProvider = delegate { return tools; };
         server.ToolInvoker = delegate(IIdeTool tool, IReadOnlyDictionary<string, string> arguments)
         {
@@ -71,8 +88,12 @@ internal static class Harness
         Console.WriteLine("TOKEN " + server.AuthToken);
         Console.Out.Flush();
 
-        // Keep serving until killed.
-        Thread.Sleep(Timeout.Infinite);
+        if (args.Length == 2 && args[1] == "--review-fixture")
+        {
+            Console.ReadLine();
+            server.Dispose();
+        }
+        else Thread.Sleep(Timeout.Infinite);
         return 0;
     }
 }

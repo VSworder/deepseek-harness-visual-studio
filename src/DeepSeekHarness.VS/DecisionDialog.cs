@@ -49,8 +49,8 @@ namespace DeepSeekHarness.VS
 
             panel.Children.Add(new TextBlock
             {
-                Text = "The model wants to write the file on the right. Accept to save it, " +
-                       "Reject to send it back with an optional explanation.",
+                Text = "Review the proposed change on the right. Accept lets DSH continue its permission checks. " +
+                       "Reject blocks this change and sends your optional explanation to the model.",
                 TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(0, 6, 0, 12),
                 Foreground = Brushes.DimGray

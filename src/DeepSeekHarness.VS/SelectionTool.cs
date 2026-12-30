@@ -1,137 +1,118 @@
 using System;
 using System.Collections.Generic;
-using System.Text;
 using DeepSeekHarness.Bridge;
 using Microsoft.VisualStudio;
 using Microsoft.VisualStudio.Shell;
-using Microsoft.VisualStudio.Shell.Interop;
 using Microsoft.VisualStudio.TextManager.Interop;
 
 namespace DeepSeekHarness.VS
 {
-    /// <summary>
-    /// Returns the text currently selected in the editor.
-    /// </summary>
-    /// <remarks>
-    /// Saves the user from describing what they are looking at, and reads the editor buffer
-    /// so unsaved edits are included: what is on screen is what the model gets.
-    ///
-    /// Built on the classic text-manager contracts (<see cref="IVsTextView"/> and
-    /// <see cref="IVsTextLines"/>) rather than the newer editor API, which lives in NuGet
-    /// packages this extension deliberately does not take.
-    /// </remarks>
     internal sealed class SelectionTool : IIdeTool
     {
-        /// <summary>Upper bound on returned text, so one selection cannot flood the context.</summary>
-        private const int MaxCharacters = 8000;
+        private readonly IServiceProvider _services;
 
-        private readonly IServiceProvider _serviceProvider;
+        public SelectionTool(IServiceProvider services) { _services = services; }
 
-        public SelectionTool(IServiceProvider serviceProvider)
-        {
-            _serviceProvider = serviceProvider;
-        }
-
-        public string Name { get { return "get_current_selection"; } }
-
-        public string Description
-        {
-            get
-            {
-                return "Return the text currently selected in the active editor, with its file path and " +
-                       "line range. Returns a message instead when nothing is selected. Prefer this over " +
-                       "asking the user to paste code.";
-            }
-        }
-
-        public string InputSchemaJson { get { return ToolSchema.None(); } }
+        public string Name => "get_current_selection";
+        public string Description =>
+            "Read the active text buffer including unsaved edits. JSON kind is selection, caret (whole line) " +
+            "or unavailable. file may be null. line and UTF-16 column are 1-based. endLine and endColumn " +
+            "are exclusive for selections. text is capped at 8000 UTF-16 units. Check warnings and truncated.";
+        public string InputSchemaJson => ToolSchema.None();
 
         public string Invoke(IReadOnlyDictionary<string, string> arguments)
         {
             ThreadHelper.ThrowIfNotOnUIThread();
-
-            string filePath;
-            var view = ActiveEditor.Find(_serviceProvider, out filePath);
-
-            if (view == null)
-                return "No active text editor: " + (ActiveEditor.LastFailure ?? "unknown reason");
-
-            var file = filePath ?? "(unsaved document)";
-
-            int anchorLine, anchorColumn, endLine, endColumn;
-            if (view.GetSelection(out anchorLine, out anchorColumn, out endLine, out endColumn) != 0)
-                return DescribeCaret(view, file);
-
-            // A zero-width span is a caret, not a selection. Falling back to the caret's line
-            // is more useful than an empty answer: the agent gets somewhere to start, and the
-            // user does not have to re-select just to ask about the line they are on.
-            if (anchorLine == endLine && anchorColumn == endColumn)
-                return DescribeCaret(view, file);
-
-            var text = ReadSelection(view, anchorLine, anchorColumn, endLine, endColumn);
-
-            if (string.IsNullOrEmpty(text))
-                return "Nothing is selected in " + (filePath ?? "the active editor") + ".";
-
-            var truncated = string.Empty;
-            if (text.Length > MaxCharacters)
+            var warnings = new List<string>();
+            EditorSpan? span = null;
+            string file = null, text = null;
+            bool truncated = false;
+            try
             {
-                text = text.Substring(0, MaxCharacters);
-                truncated = "\n\n[truncated at " + MaxCharacters + " characters]";
+                var manager = _services.GetService(typeof(SVsTextManager)) as IVsTextManager
+                    ?? throw new InvalidOperationException("The Visual Studio text manager is unavailable.");
+                // Ask for the last active text view so the terminal can have focus.
+                int hr = manager.GetActiveView(0, null, out var view);
+                if (hr != 0 || view == null)
+                    throw new InvalidOperationException($"No active text view (0x{hr:x8}). Open a file and click in it.");
+
+                // A failed caret lookup shouldn't hide a known file path, and a
+                // failed buffer lookup shouldn't hide a known selection range.
+                hr = view.GetBuffer(out var buffer);
+                if (hr == 0 && buffer != null) file = DocumentPath(buffer, warnings);
+                else warnings.Add($"The editor buffer is unavailable (0x{hr:x8}).");
+                span = Location(view, warnings);
+                if (hr == 0 && buffer != null) text = ReadText(buffer, span.Value, out truncated);
+            }
+            catch (Exception ex) { warnings.Add("Cannot read the active editor. " + ex.Message); }
+            return EditorReports.Selection(file, span, text, warnings, truncated);
+        }
+
+        private static EditorSpan Location(IVsTextView view, List<string> warnings)
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            int hr = view.GetSelection(out int line, out int column, out int endLine, out int endColumn);
+            if (hr == 0 && (line != endLine || column != endColumn))
+                return new EditorSpan(line, column, endLine, endColumn);
+            // Both supported editors return S_FALSE for a collapsed selection.
+            if (hr != VSConstants.S_OK && hr != VSConstants.S_FALSE)
+                warnings.Add($"Selection unavailable (0x{hr:x8}). Reading the caret line.");
+            Check(view.GetCaretPos(out line, out column), "caret position");
+            return new EditorSpan(line, column, line, column);
+        }
+
+        private static void Check(int hr, string field)
+        {
+            if (hr != 0) throw new InvalidOperationException($"Cannot read the {field} (0x{hr:x8}).");
+        }
+
+        private static string DocumentPath(IVsTextLines buffer, List<string> warnings)
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            try
+            {
+                var key = VSConstants.VsTextBufferUserDataGuid.VsBufferMoniker_guid;
+                if (buffer is IVsUserData data && data.GetData(ref key, out var path) == 0 &&
+                    path is string file && !string.IsNullOrWhiteSpace(file)) return file;
+                warnings.Add("The buffer has no file path. It may be unsaved.");
+            }
+            catch (Exception ex) { warnings.Add("Cannot read the buffer's file path. " + ex.Message); }
+            return null;
+        }
+
+        private static string ReadText(IVsTextLines buffer, EditorSpan span, out bool truncated)
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            int line = span.Line, column = span.Column, endLine = span.EndLine, endColumn = span.EndColumn;
+            if (span.IsCaret)
+            {
+                column = 0;
+                Check(buffer.GetLengthOfLine(line, out endColumn), "caret line length");
             }
 
-            // The view reports 0-based lines; the transcript reads better 1-based.
-            return "Selected from " + (filePath ?? "(unsaved document)") +
-                   ", lines " + (anchorLine + 1) + "-" + (endLine + 1) +
-                   " (" + (endLine - anchorLine + 1) + " line(s)):\n\n" +
-                   text + truncated;
-        }
-
-        /// <summary>
-        /// Reports the caret's line when nothing is selected. The agent still needs to know
-        /// where the user is looking, and asking them to select text first is friction this
-        /// tool exists to remove.
-        /// </summary>
-        private static string DescribeCaret(IVsTextView view, string file)
-        {
-            int line, column;
-            if (view.GetCaretPos(out line, out column) != 0)
-                return "Nothing is selected in " + file + ", and the caret position is unavailable.";
-
-            IVsTextLines buffer;
-            if (view.GetBuffer(out buffer) != 0 || buffer == null)
-                return "Nothing is selected in " + file + " (caret at line " + (line + 1) + ").";
-
-            // Read the caret's whole line. The end index is taken from GetLengthOfLine rather
-            // than passed as -1: the API treats the index as a character offset, so -1 is not
-            // "to end of line" and comes back empty. Selection reading worked all along
-            // because it uses real offsets from GetSelection.
-            int length;
-            if (buffer.GetLengthOfLine(line, out length) != 0)
-                return "Nothing is selected in " + file + " (caret at line " + (line + 1) + ").";
-
-            string text;
-            if (length <= 0 || buffer.GetLineText(line, 0, line, length, out text) != 0 || text == null)
-                return "Nothing is selected. The caret is on " + file + ", line " + (line + 1) +
-                       " (the line is empty).";
-
-            return "Nothing is selected. The caret is on " + file + ", line " + (line + 1) +
-                   ":\n\n" + text.TrimEnd('\r', '\n');
-        }
-        /// <summary>
-        /// Reads the selected span. <see cref="IVsTextView.GetSelection"/> yields coordinates
-        /// only, so the text comes from the underlying buffer.
-        /// </summary>
-        private static string ReadSelection(IVsTextView view, int startLine, int startColumn, int endLine, int endColumn)
-        {
-            IVsTextLines buffer;
-            if (view.GetBuffer(out buffer) != 0 || buffer == null) return null;
-
-            string text;
-            if (buffer.GetLineText(startLine, startColumn, endLine, endColumn, out text) == 0)
-                return text;
-
-            return null;
+            // Bound the actual read, even for Select All. Keep one extra UTF-16
+            // unit to detect a split CRLF or surrogate pair at the wire limit.
+            truncated = false;
+            const int probe = EditorReports.MaxChars + 1;
+            if (line == endLine)
+            {
+                if (column == endColumn) return "";
+                truncated = endColumn - column > EditorReports.MaxChars;
+                endColumn = column + Math.Min(endColumn - column, probe);
+            }
+            else
+            {
+                Check(buffer.GetPositionOfLineIndex(line, column, out var start), "selection start");
+                Check(buffer.GetPositionOfLineIndex(endLine, endColumn, out var end), "selection end");
+                truncated = end - start > EditorReports.MaxChars;
+                if (end - start > probe)
+                {
+                    Check(buffer.GetLineIndexOfPosition(start + probe, out endLine, out endColumn), "selection limit");
+                }
+            }
+            Check(buffer.GetLineText(line, column, endLine, endColumn, out var text), "buffer text");
+            if (string.IsNullOrEmpty(text)) throw new InvalidOperationException("The buffer returned no text for the range.");
+            return text;
         }
     }
 }

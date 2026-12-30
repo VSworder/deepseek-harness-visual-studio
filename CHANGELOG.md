@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.3.0
+
+Changes since the last public release, 0.2.2, include the three local previews below.
+
+- **Plugin migration.** Updating the VSIX leaves separately installed DSH
+  plugins unchanged. [Remove or upgrade the standalone plugin](README.md#standalone-plugin)
+  and restart VS and DSH. The bridge rejects in-workspace review requests
+  without `x-dsh-vs-review: continue-v1`. The plugin denies gated edits when
+  it detects an incompatible copy running alongside it. Regular VS instances
+  share runtime files, so update all installations that use the extension.
+- Each review request gets its own decision, even if sessions reuse a call ID.
+  File text matching a protocol field name no longer changes review routing.
+  Duplicate gate mounts share the VS MCP client.
+- **Breaking change.** `get_environment`, `get_open_files` and
+  `get_current_selection` now return JSON in MCP text on success. If
+  `result.isError` is true, the text contains an error message. See the
+  [editor reports](docs/protocol.md#editor-queries-in-030).
+- Fixed the VS 2022 17.14 load failure in 0.2.2. One x64 package also targets
+  the VS 2026 18.10–18.x line. The minimum .NET Framework version is now 4.8.
+  We tested VS 2022 17.14 and VS 2026 18.13. Start session opens DSH Web by default.
+- Added solution, diagnostic and output reports, managed code search, document
+  navigation and asynchronous build/test jobs. Each `build_solution` or
+  `run_tests` execution requires separate VS approval.
+  Accepting a diff preserves downstream DSH permission checks.
+- Added Visual C++ declaration and document queries, confirmed references and
+  editor navigation for loaded `.vcxproj` projects. C++ services are optional.
+  We tested C++ queries on VS 2026 and missing-component handling on VS 2022.
+- Added `run_tests` with `{"runner":"test_explorer"}` for Run All Tests and
+  per-run counts. Cancelling or timing out after dispatch stops observation
+  only. The default remains `dotnet test --no-restore` for restored projects.
+- Removed local PDB paths from the release package. Release builds now check
+  the archive's identity, target ranges, assemblies and paths before installation.
+
 ## 0.2.5 (local preview)
 
 - Read bounded tails from the Build and Test output panes with `get_output_window`.

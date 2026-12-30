@@ -63,28 +63,36 @@ namespace DeepSeekHarness.VS
 
         public string Name => _test ? "run_tests" : "build_solution";
         public string Description => (_test
-            ? "Run dotnet test --no-restore on the saved solution for fresh TRX counts and failure stacks. "
+            ? "Run tests in the saved solution. Use dotnet (default) for TRX failures and stacks, " +
+              "or test_explorer to run all tests with the IDE's adapters and report counts. "
             : "Build the saved solution in the active VS configuration for a fresh outcome and diagnostics. ") +
             "Runs project code. Requires separate VS confirmation each time. Returns a jobId immediately. " +
             "Poll get_job for the result. timeoutSeconds includes approval time.";
         public string InputSchemaJson =>
-            "{\"type\":\"object\",\"properties\":{\"timeoutSeconds\":{\"type\":\"integer\",\"minimum\":1," +
+            "{\"type\":\"object\",\"properties\":{" + (_test
+                ? "\"runner\":{\"type\":\"string\",\"enum\":[\"dotnet\",\"test_explorer\"],\"default\":\"dotnet\"},"
+                : "") + "\"timeoutSeconds\":{\"type\":\"integer\",\"minimum\":1," +
             "\"maximum\":3600,\"default\":600}},\"additionalProperties\":false}";
 
         public string Invoke(IReadOnlyDictionary<string, string> arguments)
         {
             int timeout = 600;
-            if (arguments.Count > 0 && (arguments.Count != 1 ||
-                !arguments.TryGetValue("timeoutSeconds", out var value) ||
-                !int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out timeout)))
-                throw new ArgumentException("Only an integer timeoutSeconds is accepted.");
+            foreach (var key in arguments.Keys)
+                if (key != "timeoutSeconds" && (!_test || key != "runner"))
+                    throw new ArgumentException("Unexpected " + Name + " argument: " + key);
+            if (arguments.TryGetValue("timeoutSeconds", out var value) &&
+                !int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out timeout))
+                throw new ArgumentException("timeoutSeconds must be an integer.");
+            if (arguments.TryGetValue("runner", out var runner) && runner != "dotnet" && runner != "test_explorer")
+                throw new ArgumentException("runner must be dotnet or test_explorer.");
+            bool explorer = runner == "test_explorer";
 
             string solution = null, configuration = null;
             return _jobs.Start(Name, timeout, async token =>
             {
                 await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync(token);
                 solution = Validate(out configuration);
-                return await ActionApproval.ShowAsync(_test, solution, configuration, timeout, token);
+                return await ActionApproval.ShowAsync(_test, explorer, solution, configuration, timeout, token);
             }, async (progress, token) =>
             {
                 // The user can edit or change solutions while the modeless window is up.
@@ -95,6 +103,8 @@ namespace DeepSeekHarness.VS
                 token.ThrowIfCancellationRequested();
                 if (!_test)
                     return await BuildRunner.RunAsync(_services, solution, configuration, progress, _log, token);
+                if (explorer)
+                    return await ExplorerRunner.RunAsync(_services, solution, progress, _log, token);
                 await TaskScheduler.Default;
                 token.ThrowIfCancellationRequested();
                 return await TestRunner.RunAsync(solution, progress, token).ConfigureAwait(false);

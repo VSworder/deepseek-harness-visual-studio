@@ -10,6 +10,7 @@ namespace DeepSeekHarness.VS
     internal sealed class SearchQuery
     {
         public string Name { get; private set; }
+        public bool Cpp { get; private set; }
         public string File { get; private set; }
         public string Project { get; private set; }
         public int Line { get; private set; }
@@ -46,7 +47,9 @@ namespace DeepSeekHarness.VS
             else
             {
                 properties["name"] = new { type = "string", minLength = 1,
-                    description = "Exact short symbol name without qualifiers, signature or wildcards. Case-sensitive in C#, case-insensitive in Visual Basic." };
+                    description = "Exact short symbol name without qualifiers, signature or wildcards. Case-sensitive in C# and C++, case-insensitive in Visual Basic." };
+                properties["language"] = new { type = "string", @enum = new[] { "managed", "cpp" },
+                    @default = "managed", description = "Search C# and VB (managed) or the Visual C++ index (cpp)." };
             }
             properties["project"] = project;
             return new JavaScriptSerializer().Serialize(new
@@ -61,7 +64,7 @@ namespace DeepSeekHarness.VS
             var required = fileOnly ? DocumentFields : references ? ReferenceFields : SymbolFields;
             if (args == null) throw new ArgumentException("Required arguments are " + string.Join(", ", required) + ".");
             foreach (var key in args.Keys)
-                if (key != "project" && !required.Contains(key))
+                if (key != "project" && (references || key != "language") && !required.Contains(key))
                     throw new ArgumentException("Unexpected search argument '" + key + "'.");
 
             string Text(string key)
@@ -82,6 +85,7 @@ namespace DeepSeekHarness.VS
             if (references)
             {
                 query.File = Text("file");
+                query.Cpp = NativeExtensions.Contains(Path.GetExtension(query.File));
                 if (!fileOnly)
                 {
                     query.Line = Position("line");
@@ -91,11 +95,21 @@ namespace DeepSeekHarness.VS
             else
             {
                 query.Name = Text("name");
+                if (args.ContainsKey("language"))
+                {
+                    var language = Text("language");
+                    if (language != "cpp" && language != "managed")
+                        throw new ArgumentException("language must be managed or cpp.");
+                    query.Cpp = language == "cpp";
+                }
                 if (query.Name.Any(char.IsWhiteSpace) || query.Name.IndexOfAny(".*?()<>:/\\,".ToCharArray()) >= 0)
                     throw new ArgumentException("name must be an exact short symbol name without a qualifier or signature.");
             }
             return query;
         }
+
+        private static readonly HashSet<string> NativeExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            { ".c", ".cpp", ".cxx", ".cc", ".ixx", ".cppm", ".h", ".hpp", ".hh", ".hxx", ".inl" };
 
         // Resolve only the spelling here. Linked documents may be outside the solution
         // directory. The workspace lookup decides whether this file is searchable.

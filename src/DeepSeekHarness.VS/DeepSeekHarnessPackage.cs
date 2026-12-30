@@ -237,40 +237,22 @@ namespace DeepSeekHarness.VS
             }
         }
 
-        /// <summary>
-        /// Proposals already being reviewed, keyed by the harness call they belong to.
-        /// </summary>
-        /// <remarks>
-        /// The gate can be mounted twice - the extension mounts it, and a user may also have
-        /// installed the package into their DeepSeek Harness profile - in which case both
-        /// listeners intercept the same call and both post it here. Without this the reviewer
-        /// would be shown two diffs for one edit and the second verdict would be discarded.
-        /// </remarks>
-        private readonly Dictionary<string, Task<PermissionDecision>> _reviewsInFlight =
-            new Dictionary<string, Task<PermissionDecision>>(StringComparer.Ordinal);
+        // Only the plugin can identify duplicate listeners for one execution.
+        // Model call IDs may recur across sessions. Each HTTP request requires
+        // its own decision, with a single visible diff and prompt at a time.
+        private readonly SemaphoreSlim _reviewSlot = new SemaphoreSlim(1, 1);
 
-        private Task<PermissionDecision> OnPermissionRequestedAsync(PermissionRequest request)
+        private async Task<PermissionDecision> OnPermissionRequestedAsync(PermissionRequest request)
         {
-            // Only de-duplicate when the plugin told us which call this is. Without an id
-            // there is nothing to match on, and treating every anonymous proposal as the
-            // same one would silently drop real reviews.
-            if (string.IsNullOrEmpty(request.CallId)) return PresentAndWaitAsync(request);
-
-            // GetOrAdd can execute a value factory twice. Start a single UI
-            // review for this id, and only schedule removal for its owner.
-            Task<PermissionDecision> shared;
-            lock (_reviewsInFlight)
+            await _reviewSlot.WaitAsync().ConfigureAwait(false);
+            try
             {
-                if (_reviewsInFlight.TryGetValue(request.CallId, out shared)) return shared;
-                shared = PresentAndWaitAsync(request);
-                _reviewsInFlight.Add(request.CallId, shared);
+                return await PresentAndWaitAsync(request).ConfigureAwait(false);
             }
-            shared.ContinueWith(_ =>
+            finally
             {
-                lock (_reviewsInFlight) _reviewsInFlight.Remove(request.CallId);
-            }, TaskScheduler.Default);
-
-            return shared;
+                _reviewSlot.Release();
+            }
         }
 
         private Task<PermissionDecision> PresentAndWaitAsync(PermissionRequest request)
@@ -425,11 +407,10 @@ namespace DeepSeekHarness.VS
 
                 var answer = VsShellUtilities.ShowMessageBox(this,
                     "Delete the files this extension installed?\n\n" + root +
-                    "\n\nCleanup only - you do not need this to stop using the extension.\n\n" +
-                    "Uninstalling it from Manage Extensions already removes every capability; what stays behind\n" +
-                    "is a plugin file, a launch script and this log, none of which run on their own.\n\n" +
-                    "Run this if you also want the folder gone. Sessions already started from the launch\n" +
-                    "script keep running, but stop being gated once the plugin is deleted.",
+                    "\n\nStop related DSH sessions and close other Visual Studio instances first. " +
+                    "Running sessions can retain the loaded plugin.\n\n" +
+                    "This stops the bridge and removes shared runtime files. " +
+                    "Logging can recreate the folder and log. Cleanup is optional for uninstalling.",
                     "DeepSeek Harness", OLEMSGICON.OLEMSGICON_WARNING,
                     OLEMSGBUTTON.OLEMSGBUTTON_YESNO, OLEMSGDEFBUTTON.OLEMSGDEFBUTTON_SECOND);
 
@@ -449,7 +430,8 @@ namespace DeepSeekHarness.VS
                 System.IO.Directory.Delete(root, true);
                 Log("removed " + root);
                 VsShellUtilities.ShowMessageBox(this,
-                    "Removed:\n\n" + root +
+                    "Removed runtime files from\n\n" + root +
+                    "\n\nThe folder and log may have been recreated." +
                     "\n\nUninstall the extension itself from Extensions > Manage Extensions when you want it gone.",
                     "DeepSeek Harness", OLEMSGICON.OLEMSGICON_INFO, OLEMSGBUTTON.OLEMSGBUTTON_OK, OLEMSGDEFBUTTON.OLEMSGDEFBUTTON_FIRST);
             }
@@ -574,11 +556,9 @@ namespace DeepSeekHarness.VS
         }
 
         /// <summary>
-        /// Appends to a log under %LOCALAPPDATA%\DeepSeekHarness\. Every failure path in
-        /// this extension is silent by design (fail-open), so this file is the only way to
-        /// find out that the gate stopped working.
+        /// Appends to the active instance's runtime log, including review failures.
         /// </summary>
-        private static void Log(string message)
+        internal static void Log(string message)
         {
             try
             {

@@ -43,7 +43,9 @@ internal static class SearchReportsTests
         var required = references ? new[] { "file", "line", "column" } : new[] { "name" };
         Check((string)schema["type"] == "object" && !(bool)schema["additionalProperties"], "closed schema");
         Check(((object[])schema["required"]).SequenceEqual(required), "required fields");
-        Check(fields.Count == required.Length + 1 && fields.ContainsKey("project"), "optional project");
+        Check(fields.Count == required.Length + (references ? 1 : 2) && fields.ContainsKey("project"), "optional project");
+        if (!references)
+            Check((string)((Json)fields["language"])["default"] == "managed", "default language");
         foreach (var field in required.Concat(new[] { "project" }))
         {
             var item = (Json)fields[field];
@@ -60,6 +62,12 @@ internal static class SearchReportsTests
         var find = SearchQuery.Parse(false, new Args { ["name"] = "\u5904\u7406", ["project"] = "App UI" });
         Check(find.Name == "\u5904\u7406" && find.Project == "App UI" && find.File == null, "exact name and project");
         Check(SearchQuery.Parse(false, new Args { ["name"] = "Foo" }).Project == null, "no project filter");
+        Check(!find.Cpp && SearchQuery.Parse(false, new Args { ["name"] = "Add", ["language"] = "cpp" }).Cpp, "native opt in");
+        Check(SearchQuery.Parse(true, Location("src/Types.HPP")).Cpp, "native extension");
+        Reject(() => SearchQuery.Parse(false, new Args { ["name"] = "Add", ["language"] = "all" }), "language");
+        var unexpected = Location();
+        unexpected["language"] = "cpp";
+        Reject(() => SearchQuery.Parse(true, unexpected), "language");
         Reject(() => SearchQuery.Parse(false, null), "name");
         Reject(() => SearchQuery.Parse(false, new Args()), "name");
         Reject(() => SearchQuery.Parse(false, new Args { ["name"] = "Foo", ["file"] = "X.cs" }), "file");

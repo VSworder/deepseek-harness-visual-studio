@@ -19,7 +19,7 @@ namespace DeepSeekHarness.Bridge
     {
         // Search arguments have their own "name". Read only direct members:
         // JSON-RPC permits params.arguments to precede params.name.
-        private static IEnumerable<KeyValuePair<string, string>> Members(string json)
+        internal static IEnumerable<KeyValuePair<string, string>> Members(string json)
         {
             if (string.IsNullOrWhiteSpace(json)) yield break;
             int i = 0;
@@ -47,8 +47,12 @@ namespace DeepSeekHarness.Bridge
                 if (i < json.Length && json[i] == '}') break;
                 if (i >= json.Length || json[i++] != ',') throw new FormatException("Expected a comma between properties.");
                 SkipSpace();
+                if (i < json.Length && json[i] == '}') throw new FormatException("Trailing comma in JSON object.");
             }
             if (i >= json.Length) throw new FormatException("Incomplete JSON object.");
+            i++;
+            SkipSpace();
+            if (i != json.Length) throw new FormatException("Unexpected text after JSON object.");
         }
 
         public static bool HasMember(string json, string name) => ReadRawMember(json, name) != null;
@@ -141,7 +145,7 @@ namespace DeepSeekHarness.Bridge
         }
 
         /// <summary>Reads a JSON string literal starting at the opening quote.</summary>
-        private static string ReadQuoted(string json, int start, out int afterEnd)
+        internal static string ReadQuoted(string json, int start, out int afterEnd)
         {
             afterEnd = -1;
             if (start >= json.Length || json[start] != '"') return null;
@@ -171,7 +175,7 @@ namespace DeepSeekHarness.Bridge
                             sb.Append((char)Convert.ToInt32(json.Substring(i + 1, 4), 16));
                             i += 4;
                             break;
-                        default: sb.Append(esc); break;
+                        default: return null;
                     }
                 }
                 else if (c == '"')
@@ -181,6 +185,7 @@ namespace DeepSeekHarness.Bridge
                 }
                 else
                 {
+                    if (c < ' ') return null;
                     sb.Append(c);
                 }
             }

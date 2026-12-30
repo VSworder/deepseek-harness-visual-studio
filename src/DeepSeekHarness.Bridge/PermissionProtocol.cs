@@ -47,10 +47,8 @@ namespace DeepSeekHarness.Bridge
         /// The harness call this proposal belongs to, when the plugin supplied one.
         /// </summary>
         /// <remarks>
-        /// Used to recognise the same call arriving twice. That happens when the gate is
-        /// mounted more than once - the extension mounts it, and the user may also have
-        /// installed it into their profile - and without this the reviewer would be shown
-        /// two diffs for one edit.
+        /// Metadata only. Distinct proposals, including those from different
+        /// sessions, can have the same identifier and must be reviewed separately.
         /// </remarks>
         public string CallId { get; set; }
     }

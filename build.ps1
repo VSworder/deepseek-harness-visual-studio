@@ -15,6 +15,8 @@ param(
 
     [string] $VsInstallRoot,
 
+    [string] $CppInstallRoot,
+
     [switch] $Install
 )
 
@@ -48,6 +50,14 @@ if (Test-Path $vswhere) {
     if ($latest) { $buildRoot = $latest.Trim() }
 }
 $msbuild = Join-Path $buildRoot 'MSBuild\Current\Bin\MSBuild.exe'
+if (-not $CppInstallRoot -and (Test-Path $vswhere)) {
+    $CppInstallRoot = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.CoreIde -property installationPath
+}
+if (-not $CppInstallRoot -or -not (Test-Path (Join-Path $CppInstallRoot 'Common7\IDE\PrivateAssemblies\Microsoft.VisualStudio.CppSvc.Internal.dll'))) {
+    throw 'The C++ adapter requires the C++ IDE components at build time. Specify -CppInstallRoot.'
+}
+$CppInstallRoot = (Resolve-Path -LiteralPath $CppInstallRoot).Path
+Write-Host "C++ COM metadata: $CppInstallRoot"
 Write-Host "MSBuild: $msbuild"
 if (-not (Test-Path $msbuild)) { throw "MSBuild not found at $msbuild" }
 
@@ -87,7 +97,7 @@ $project = Join-Path $repoRoot 'src\DeepSeekHarness.Vsix\DeepSeekHarness.Vsix.cs
 $buildStarted = Get-Date
 
 Write-Host "`n==> Restoring" -ForegroundColor Cyan
-$properties = @("/p:Configuration=$Configuration", "/p:VsInstallRoot=$vsRoot", '/v:minimal', '/nologo')
+$properties = @("/p:Configuration=$Configuration", "/p:VsInstallRoot=$vsRoot", "/p:CppInstallRoot=$CppInstallRoot", '/v:minimal', '/nologo')
 & $msbuild $project /t:Restore @properties
 if ($LASTEXITCODE -ne 0) { throw "Restore failed." }
 
@@ -104,6 +114,10 @@ $vsix = Get-ChildItem (Join-Path $repoRoot 'artifacts') -Filter '*.vsix' -ErrorA
 
 if (-not $vsix) { throw "Build reported success but no .vsix was produced or updated." }
 Write-Host "`nVSIX: $($vsix.FullName)  ($([math]::Round($vsix.Length / 1KB)) KB)" -ForegroundColor Green
+
+if ($Configuration -eq 'Release') {
+    & (Join-Path $repoRoot 'tests\check-vsix.ps1') -Path $vsix.FullName
+}
 
 if ($Install) {
     Write-Host "`n==> Installing into Visual Studio" -ForegroundColor Cyan

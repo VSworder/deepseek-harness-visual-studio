@@ -23,6 +23,11 @@ namespace DeepSeekHarness.Bridge
         /// <summary>Header the hook uses to present the lock file's auth token.</summary>
         public const string AuthHeader = "x-dsh-vs-authorization";
 
+        // Compatibility declaration, not authentication. A legacy gate maps
+        // accept:true to a final allow instead of continuing DSH's checks.
+        public const string ReviewHeader = "x-dsh-vs-review";
+        public const string ReviewMode = "continue-v1";
+
         private readonly HttpListener _listener = new HttpListener();
         private readonly string _authToken;
         private readonly IWorkspaceMatcher _workspaceMatcher;
@@ -201,7 +206,7 @@ namespace DeepSeekHarness.Bridge
                 return;
             }
 
-            if (string.IsNullOrEmpty(request.FilePath))
+            if (string.IsNullOrWhiteSpace(request.FilePath))
             {
                 await WriteJsonAsync(context, 400, "{\"error\":\"filePath is required\"}").ConfigureAwait(false);
                 return;
@@ -213,6 +218,17 @@ namespace DeepSeekHarness.Bridge
                 _log("declining to gate session in " + request.Cwd + " (not this workspace)");
                 await WriteJsonAsync(context, 200, PermissionDecision.DeclineToGate("not this workspace").ToJson())
                     .ConfigureAwait(false);
+                return;
+            }
+
+            // A non-200 response is a transport failure to the old client. Send
+            // a verdict it actually understands, before showing any diff.
+            if (!string.Equals(context.Request.Headers[ReviewHeader], ReviewMode, StringComparison.Ordinal))
+            {
+                const string reason = "Incompatible VS gate. Update or remove the standalone dsh-plugin-vs-gate " +
+                    "in the active DSH profile, then restart Visual Studio and DSH.";
+                _log(reason);
+                await WriteJsonAsync(context, 200, PermissionDecision.Rejected(reason).ToJson()).ConfigureAwait(false);
                 return;
             }
 
@@ -263,100 +279,43 @@ namespace DeepSeekHarness.Bridge
             await context.Response.OutputStream.FlushAsync().ConfigureAwait(false);
         }
 
-        /// <summary>
-        /// Minimal JSON reader for the known request shape. Kept dependency-free; a
-        /// malformed body throws so the endpoint can answer 400 instead of guessing.
-        /// </summary>
+        // Look at top-level keys only. Proposed file contents are unrestricted
+        // text and can themselves be strings such as "cwd" or "callId".
         internal static PermissionRequest ParsePermissionRequest(string json)
         {
-            if (string.IsNullOrWhiteSpace(json)) throw new FormatException("empty body");
-            if (json.TrimStart()[0] != '{') throw new FormatException("body is not a JSON object");
-
-            return new PermissionRequest
+            var fields = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var member in JsonRpc.Members(json))
             {
-                FilePath = ReadString(json, "filePath"),
-                CurrentContents = ReadString(json, "currentContents"),
-                NewContents = ReadString(json, "newContents"),
-                Cwd = ReadString(json, "cwd"),
-                PermissionMode = ReadString(json, "permissionMode"),
-                TranscriptPath = ReadString(json, "transcriptPath"),
-                Pid = ReadInt(json, "pid"),
-                CallId = ReadString(json, "callId")
-            };
-        }
-
-        internal static string ReadString(string json, string name)
-        {
-            var key = "\"" + name + "\"";
-            var at = json.IndexOf(key, StringComparison.Ordinal);
-            if (at < 0) return null;
-
-            at = json.IndexOf(':', at + key.Length);
-            if (at < 0) return null;
-            at++;
-
-            while (at < json.Length && char.IsWhiteSpace(json[at])) at++;
-            if (at >= json.Length) return null;
-            if (json[at] == 'n') return null;          // null literal
-            if (json[at] != '"') throw new FormatException("field '" + name + "' is not a string");
-
-            var sb = new StringBuilder();
-            for (var i = at + 1; i < json.Length; i++)
-            {
-                var c = json[i];
-                if (c == '\\')
-                {
-                    if (++i >= json.Length) break;
-                    var esc = json[i];
-                    switch (esc)
-                    {
-                        case '"': sb.Append('"'); break;
-                        case '\\': sb.Append('\\'); break;
-                        case '/': sb.Append('/'); break;
-                        case 'b': sb.Append('\b'); break;
-                        case 'f': sb.Append('\f'); break;
-                        case 'n': sb.Append('\n'); break;
-                        case 'r': sb.Append('\r'); break;
-                        case 't': sb.Append('\t'); break;
-                        case 'u':
-                            if (i + 4 < json.Length)
-                            {
-                                sb.Append((char)Convert.ToInt32(json.Substring(i + 1, 4), 16));
-                                i += 4;
-                            }
-                            break;
-                        default: sb.Append(esc); break;
-                    }
-                }
-                else if (c == '"')
-                {
-                    return sb.ToString();
-                }
-                else
-                {
-                    sb.Append(c);
-                }
+                if (fields.ContainsKey(member.Key)) throw new FormatException("Duplicate review field.");
+                fields.Add(member.Key, member.Value);
             }
 
-            throw new FormatException("unterminated string in field '" + name + "'");
-        }
+            string Text(string key)
+            {
+                if (!fields.TryGetValue(key, out var raw) || raw == "null") return null;
+                return JsonRpc.ReadQuoted(raw, 0, out _) ?? throw new FormatException("Invalid " + key + ".");
+            }
 
-        internal static int ReadInt(string json, string name)
-        {
-            var key = "\"" + name + "\"";
-            var at = json.IndexOf(key, StringComparison.Ordinal);
-            if (at < 0) return 0;
+            var pid = 0;
+            if (fields.TryGetValue("pid", out var value) && value != "null" &&
+                !int.TryParse(value, System.Globalization.NumberStyles.None,
+                    System.Globalization.CultureInfo.InvariantCulture, out pid))
+                throw new FormatException("Invalid pid.");
 
-            at = json.IndexOf(':', at + key.Length);
-            if (at < 0) return 0;
-            at++;
-
-            var start = at;
-            while (at < json.Length && (char.IsDigit(json[at]) || json[at] == '-')) at++;
-            if (at == start) return 0;
-
-            int value;
-            return int.TryParse(json.Substring(start, at - start), out value) ? value : 0;
+            var request = new PermissionRequest
+            {
+                FilePath = Text("filePath"),
+                CurrentContents = Text("currentContents"),
+                NewContents = Text("newContents"),
+                Cwd = Text("cwd"),
+                PermissionMode = Text("permissionMode"),
+                TranscriptPath = Text("transcriptPath"),
+                Pid = pid,
+                CallId = Text("callId")
+            };
+            if (string.IsNullOrWhiteSpace(request.Cwd) || request.NewContents == null)
+                throw new FormatException("Missing cwd or newContents.");
+            return request;
         }
 
         public void Dispose()

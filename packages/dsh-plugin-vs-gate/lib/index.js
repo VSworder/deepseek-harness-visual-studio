@@ -65,12 +65,51 @@ const REVIEW_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 // The profile and the VS patch can load two copies of this module. They see the same
 // execution object during next(), even when their module paths and contexts differ.
 const reviewing = globalThis[Symbol.for('dsh-plugin-vs-gate.reviewing')] ??= new WeakSet();
+const checked = globalThis[Symbol.for('dsh-plugin-vs-gate.checked')] ??= new WeakSet();
+const mcpOwners = globalThis[Symbol.for('dsh-plugin-vs-gate.mcpOwners')] ??= new WeakMap();
+
+// A package installed in a profile can also be active under a custom entry
+// id. Compare live callbacks, not files on disk: the normal same-id overlay
+// replaces the profile entry for this launch and needs no intervention.
+const compatible = Symbol.for('dsh-plugin-vs-gate.continue-v1');
+Object.defineProperty(apply, compatible, { value: true });
+const CONFLICT = 'Incompatible VS gate. Update or remove the standalone dsh-plugin-vs-gate in the active DSH profile, then restart Visual Studio and DSH.';
+
+function needsReview(exec) {
+	return GATED_TOOLS.has(exec.name) &&
+		!(exec.name === 'str_replace_editor' && READ_ONLY_COMMANDS.has(exec.arguments?.command));
+}
+
+function hasLegacyGate(ctx) {
+	for (const runtime of ctx.registry?.values?.() ?? []) {
+		if (runtime.name !== name || runtime.callback?.[compatible]) continue;
+		for (const fiber of runtime.fibers) {
+			if (fiber.state === 2) return true; // Cordis 4 active
+		}
+	}
+	return false;
+}
 
 function apply(ctx) {
 	const seenTools = new WeakMap();
 	ctx.effect(function* () {
+		// A deny-only guard also runs after an earlier listener short-circuits
+		// the waterfall. Never infer approval from a shared model call ID.
+		const tools = ctx.get?.('tools');
+		if (typeof tools?.guard === 'function') {
+			yield tools.guard(exec => {
+				if (!needsReview(exec)) return;
+				if (hasLegacyGate(ctx)) return CONFLICT;
+				if (explicitBridge() && !checked.has(exec))
+					return 'Visual Studio review was skipped by an earlier DSH hook. Check the active profile and retry.';
+			});
+		}
 		yield ctx.on('tools/pre-execute', async (exec, next) => {
 			if (reviewing.has(exec)) return next();
+			if (needsReview(exec) && hasLegacyGate(ctx)) {
+				ctx.logger.warn(CONFLICT);
+				return { kind: 'deny', reason: CONFLICT };
+			}
 			reviewing.add(exec);
 			try {
 				// One DSH web process can host sessions in different directories.
@@ -79,6 +118,7 @@ function apply(ctx) {
 					? await review(ctx, exec, cwd)
 					: extraReview(ctx, exec, cwd, seenTools);
 				if (decision?.kind === 'deny' || decision?.kind === 'cancel') return decision;
+				if (needsReview(exec)) checked.add(exec);
 				// A VS acceptance must not bypass another hook. Our ask may only
 				// strengthen an allow, never replace a denial or cancellation.
 				const downstream = await next();
@@ -86,7 +126,7 @@ function apply(ctx) {
 			} finally {
 				reviewing.delete(exec);
 			}
-		});
+		}, { prepend: true });
 
 		yield mountVisualStudioTools(ctx);
 	}, 'vs-gate lifecycle');
@@ -113,6 +153,9 @@ function mountVisualStudioTools(ctx) {
 	const loader = ctx.get?.('loader');
 	if (loader === undefined || typeof loader.import !== 'function') return () => {};
 
+	const root = ctx.root ?? ctx;
+	if (mcpOwners.has(root)) return () => {};
+	mcpOwners.set(root, ctx);
 	let timer;
 	let giveUp;
 	let settled = false;
@@ -138,7 +181,15 @@ function mountVisualStudioTools(ctx) {
 			// to rely on hoisting to reach a sibling. The loader resolves plugin names for a
 			// living, which is exactly what this is.
 			const client = await loader.import('@deepseek-ai/dsh-mcp-client');
-			ctx.plugin(client, {
+			// A 0.2.2 gate always registers its own "vs" client. Let it own
+			// that name until upgraded. Current copies reserve one client
+			// per DSH root before starting the asynchronous import.
+			if (mcpOwners.get(root) !== ctx) return;
+			if (hasLegacyGate(ctx)) {
+				ctx.logger.warn(CONFLICT);
+				return;
+			}
+			await ctx.plugin(client, {
 				serverName: 'vs',
 				transport: 'streamable-http',
 				url: `http://127.0.0.1:${target.port}/mcp`,
@@ -147,7 +198,11 @@ function mountVisualStudioTools(ctx) {
 				// to start without its server would take the session down with it.
 				failOnStartupError: false
 			});
-			ctx.logger?.info?.(`vs-gate: Visual Studio tools mounted from port ${target.port}`);
+			if (ctx.get('tools')?.get?.('mcp__vs__get_environment')) {
+				ctx.logger?.info?.(`vs-gate: Visual Studio tools mounted from port ${target.port}`);
+			} else {
+				ctx.logger?.warn?.('vs-gate: Visual Studio tools are not yet available. Check the MCP connection.');
+			}
 		} catch (error) {
 			// Losing the tools is not a reason to lose the session, and it is not something to
 			// keep quiet about either. One warning, once.
@@ -168,6 +223,7 @@ function mountVisualStudioTools(ctx) {
 	attempt();
 
 	return () => {
+		if (mcpOwners.get(root) === ctx) mcpOwners.delete(root);
 		clearInterval(timer);
 		clearTimeout(giveUp);
 	};
@@ -551,8 +607,8 @@ function normalise(value) {
  * beats enclosed, and anything unrelated scores zero.
  *
  * Contains rather than equality, because a session routinely runs in a subdirectory of the
- * folder Visual Studio has open - and separator-aware, so `C:/work/app` does not match a
- * sibling `C:/work/app-service`.
+ * folder Visual Studio has open - and separator-aware, so `work/app` does not match a
+ * sibling `work/app-service`.
  */
 function workspaceScore(folders, cwd) {
 	if (!Array.isArray(folders)) return 0;
@@ -582,7 +638,8 @@ function ask(target, payload, signal) {
 			headers: {
 				'content-type': 'application/json; charset=utf-8',
 				'content-length': body.length,
-				'x-dsh-vs-authorization': target.token
+				'x-dsh-vs-authorization': target.token,
+				'x-dsh-vs-review': 'continue-v1'
 			}
 		}, (res) => {
 			const chunks = [];
