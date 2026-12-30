@@ -1,90 +1,110 @@
-[English](README.md) | 中文
-
 # DeepSeek Harness for Visual Studio
 
-当 DeepSeek Harness（DSH）使用受支持的工具修改文件时，你可以在 Visual Studio 原生比较窗口里审阅改动。DSH 还能读取选区、解决方案、诊断和输出，查找 C#、Visual Basic 和 C++ 的声明与引用，并请求构建或运行测试。
+[English](README.md) · **中文** · [在 Marketplace 安装](https://marketplace.visualstudio.com/items?itemName=VSworder.deepseek-harness-vs) · [下载 0.3.0 VSIX](https://github.com/VSworder/deepseek-harness-visual-studio/releases/download/v0.3.0/DeepSeekHarness.VisualStudio-0.3.0.vsix) · [更新记录](CHANGELOG.md)
 
-这是面向 Windows 版 **Visual Studio** 的非官方社区扩展，与 DeepSeek 没有隶属关系。VS Code 有独立的扩展生态。
+**改了 `Parse(int)`，解决方案里哪些地方会受影响？** 在 Visual Studio 里选中这个重载的声明，把下面这句话发给 DeepSeek Harness（DSH）。
 
-## 安装和启动
+> 查找所选重载的引用，按项目分组。打开一个调用点，解释传进来的值是从哪儿来的。先不要改代码。
 
-**0.3.0** 使用一个 x64 VSIX，要求 .NET Framework 4.8。下表列出安装目标，VS 2026 18.0–18.9 不在范围内。
+DSH 可以请 VS 区分 `Parse(int)` 和 `Parse(string)`，直接把你带到调用整数重载的那一行。决定怎么改之后，再让 DSH 提出修改。你可以在 VS 原生差异窗口逐行核对受支持的编辑，附上理由拒绝，或接受后继续走 DSH 的权限检查。
 
-| 目标宿主 | 会话窗口 |
-| --- | --- |
-| Visual Studio 2026 18.10 及更高的 18.x | VS 内置终端标签页 |
-| Visual Studio 2022 17.14 | 独立控制台窗口 |
+[启动会话](#启动会话) · [验证审阅](#试着拒绝一次写入) · [15 个 MCP 工具](#mcp-工具) · [从自己的终端启动](#从自己的终端启动) · [排查问题](#排查问题)
 
-本轮使用 DSH 0.2.0-rc.2 [实测](docs/testing.md)了 VS 2022 17.14 和 VS 2026 18.13。就 C++ 而言，在装有 C++ 工作负载的 VS 2026 上验证了重载区分和跨文件引用。在 VS 2022 上验证了缺少该组件时的提示，以及 C# 和 Visual Basic 查询仍可正常使用。
+这是独立开发的非官方社区扩展，与 DeepSeek 没有隶属关系。适用于 Windows x64 版 **Visual Studio**。
 
-> **升级提醒**　请先退出相关会话，一起更新装有该扩展的所有日用 VS 实例。它们共用插件文件，启动旧实例可能覆盖新版插件。升级 VSIX 不会更新 DSH profile 中的独立插件。0.3.0 的桥会拒绝沿用旧协议的审阅请求，包括早期预览版发出的请求。请在各个受影响的 profile 中[移除旧插件或安装配套版本](#独立插件)，重启 VS 和 DSH 后再审阅改动。一直使用 VSIX 自带插件的用户无需单独安装插件。
+## 启动会话
 
-1. 安装并配置 DSH。可用 `npm install -g @deepseek-ai/dsh` 安装，确保 VS 可以找到 `dsh.cmd`。
-2. 关闭 VS，双击发行附件 `DeepSeekHarness.VisualStudio-0.3.0.vsix` 安装。重新打开 VS 和一个已保存的解决方案。
-3. 选择 **Tools → DeepSeek Harness → Start session**。DSH Web 默认在浏览器中打开。**保持终端运行**，结束时在终端按 Ctrl+C。若浏览器没有自动打开，使用终端显示的本地地址。
+两代 VS 共用一个安装包，需要 .NET Framework 4.8。DSH 服务在下表所列的终端里运行，默认用浏览器打开 DSH Web。
 
-偏好终端界面时，可另装 `npm install -g @deepseek-harness-tui/dsh-tui`，选择 **Start TUI session**。Web 模式无需安装 TUI。
+| Visual Studio | 启动位置 | [实测版本](docs/testing.md) |
+| --- | --- | --- |
+| 2022 17.14 | 独立控制台 | 17.14 |
+| 2026 18.10 及更高的 18.x 版本 | VS 内置终端标签页 | 18.13 |
 
-### 验证拒绝后文件不会落盘
+> **从旧版升级到 0.3.0** 请先停止相关会话，一起更新装有扩展的常规 VS 实例。旧实例启动时可能覆盖共享的插件文件。如果还单独装过 `dsh-plugin-vs-gate`，请在对应的 profile 里[更新或移除旧插件](#独立插件)，再重启 VS 和 DSH。VSIX 不会替你更新独立插件。新版会拒绝使用旧协议的审阅请求，包括早期预览版的请求。
 
-在临时解决方案中选中一段代码，向 DSH 发出以下请求。
+1. **准备 DSH**　在本机安装并配置 DSH，例如运行 `npm install -g @deepseek-ai/dsh`。确保 VS 能找到 `dsh.cmd`。本次搭配测试的 DSH 版本是 `0.2.0-rc.2`。
+2. **安装扩展**　从 [Marketplace](https://marketplace.visualstudio.com/items?itemName=VSworder.deepseek-harness-vs) 安装，或关闭 VS 后双击 [VSIX](https://github.com/VSworder/deepseek-harness-visual-studio/releases/download/v0.3.0/DeepSeekHarness.VisualStudio-0.3.0.vsix)。重启 VS，打开一个已保存的解决方案。
+3. **打开会话**　选择 **Tools → DeepSeek Harness → Start session**。如果浏览器没有自动打开，访问终端显示的本地地址。会话期间保持终端运行，结束时在终端按 Ctrl+C。
 
-> 用 `mcp__vs__get_current_selection` 解释我选中的代码，再用 `write` 在解决方案目录新建 `review-demo.txt`，写一行摘要。只尝试一次，不用 Shell。
+**只用 Web 无需安装 `dsh-tui`。** 想在终端里对话时，再运行 `npm install -g @deepseek-harness-tui/dsh-tui`，选择 **Start TUI session**。
 
-检查左侧的当前内容和右侧的提议。点 **Reject** 并附上理由，确认没有创建文件，DSH 也收到理由。点 **Accept** 只表示通过 VS 审阅，DSH 仍会执行其余权限和沙箱检查。实际写入由 DSH 工具完成。
+### 试着拒绝一次写入
 
-如果没有弹出 diff，先在 **Status…** 核对桥接服务、插件路径、启动器和本次 VS 进程的工具调用次数。通过 **Open log** 查看 `%LOCALAPPDATA%\DeepSeekHarness\vs-extension.log` 中的启动信息、审阅决定、工具耗时和错误。检查 DSH 输出中是否出现 `entry did not activate` 或 `vs-gate:` 警告。能打开网页或调用 MCP 工具，仍需另行验证文件审阅。
+在临时解决方案里选中几行代码，确认目录里没有 `review-demo.txt`，然后发给 DSH。
+
+> 用 `mcp__vs__get_current_selection` 读取选区。只用 `write` 在解决方案目录新建 `review-demo.txt`，写入一行摘要。只尝试一次，不用 Shell。
+
+VS 会在左侧显示磁盘原文，右侧显示建议内容。新文件的左侧为空。先在 **Reason** 里填入“先不创建文件”，再点 **Reject**。检查 DSH 是否收到这句话，并确认目录里依然没有这个文件。
+
+点 **Accept** 后，DSH 还要执行其余权限和沙箱检查。实际写入由 DSH 工具完成。差异窗口以磁盘内容为准，可能与编辑器里未保存的内容不同。
+
+## 从查引用到跑测试
+
+### 只看一个重载的引用
+
+假设 `Demo` 项目里有两个同名方法。要查 `Reader.Parse(int)`，可以把任务分成三步。
+
+| 步骤 | DSH 调用 | 要看什么 |
+| --- | --- | --- |
+| 找声明 | `find_symbols` 传 `{"name":"Parse","project":"Demo"}` | 用 `signature` 选中整数重载 |
+| 查引用 | `find_references` 传上一步的 `file`、`line` 和 `column` | 核对 `symbol`，查看排除声明本身的 `references` |
+| 读调用点 | `navigate_to` 传某一条引用的位置 | VS 打开对应文件，把光标移到调用处 |
+
+只传精确短名 `Parse`，省略 `project` 可跨项目找声明。位置参数示例为 `{"file":"Demo/Reader.cs","line":3,"column":17,"project":"Demo"}`。请使用查询实际返回的坐标。路径可相对解决方案，也可用绝对路径。行列从 1 开始，列按 UTF-16 代码单元计数。文件链接到多个项目时，`project` 用完整项目名选定起始文档，引用结果仍可跨项目。
+
+**C# 和 Visual Basic** 默认查询当前 Roslyn 工作区，包含未保存的修改。C# 名称区分大小写，VB 忽略大小写。分部类可能有多个声明位置。
+
+**Visual C++** 在装有 **使用 C++ 的桌面开发** 工作负载的 VS 2026 里加载 `.vcxproj`，等待索引就绪。给 `find_symbols` 传 `{"name":"Add","language":"cpp"}`。文件类查询和导航根据扩展名选择语言，请省略 `language`。索引可能滞后，引用结果只含 VS 确认的位置。从调用点反查最多核对 8 个候选，遇到歧义请从声明查起。[查看 C++ 限制](docs/protocol.md#source-queries-and-navigation)。
+
+本次在 VS 2026 验证了 C++ 重载和跨文件引用。VS 2022 验证了缺少 C++ 组件时的提示，以及 C# 和 VB 查询仍能正常使用。
+
+### 让 DSH 验证改动
+
+先保存文件，再告诉 DSH 要运行什么。比如刚改了 `Parse`，可以这样问。
+
+> 用 `build_solution` 构建当前解决方案，等任务结束。如果失败，结合构建输出和错误列表解释第一个错误。暂时不要修复，也不要改用 Shell。
+
+核对 VS 提示中的解决方案和操作。**每次构建或测试都要单独选择 Allow once**，关闭窗口即拒绝。这条规则只覆盖下面的扩展工具。手动操作和 Shell 命令不会触发该窗口。项目代码可以在 DSH 沙箱外读写文件或联网，**只批准可信项目**。
+
+| 操作 | 怎么运行 | 从哪里看结果 |
+| --- | --- | --- |
+| 构建 | `build_solution` 按 VS 当前配置构建 | 以 VS 构建事件为准。错误列表受筛选和刷新延迟影响 |
+| .NET 测试 | `run_tests` 默认用 `dotnet test --no-restore`，先还原依赖 | 系统 .NET SDK 默认测试配置，需要可生成 TRX 的测试适配器。任务里有命令行输出和测试计数 |
+| VS 原生测试 | `run_tests` 传 `{"runner":"test_explorer"}`，使用已安装的适配器运行全部测试 | 任务返回本轮计数，在 Test Explorer 查看具体失败项 |
+
+启动会立即返回 `jobId`。每隔几秒用 `get_job` 查询，参数形如 `{"jobId":"…"}`。`awaiting_approval`、`running` 和 `cancelling` 都表示任务尚未结束。默认超时 600 秒，包含等待确认的时间。可传 `{"timeoutSeconds":600}`，范围 1 到 3600 秒。一个 VS 进程同时只运行一个扩展任务，内存保留最近 16 个任务。
+
+**取消时请看运行方式。** 用同一编号调用 `cancel_job` 可撤回待确认的请求。取消或超时会停止独立的 `dotnet` 测试进程树。Test Explorer 收到运行命令后，取消或超时只会停止等待，实际停测请到 Test Explorer 操作。VS 构建也可能仍在运行。重试前检查 `result.mayStillBeRunning` 和 IDE 状态。[查看任务协议](docs/protocol.md#build-and-test-jobs)。
 
 ## MCP 工具
 
-| 工具 | 何时使用 |
+DSH 在工具名前加 `mcp__vs__`。下面 10 个只读工具不会额外请求审批。
+
+| 只读工具 | 返回内容 |
 | --- | --- |
-| `mcp__vs__get_environment` | 核对连接的 VS 进程、解决方案路径和工作区 |
-| `mcp__vs__get_open_files` | 查看编辑器中打开的文件及当前活动文件 |
-| `mcp__vs__get_current_selection` | 读取选区、文件和行号，未选中时读取光标所在行。可包含未保存的修改 |
-| `mcp__vs__get_solution_info` | 选择构建目标或调整依赖前，查看当前配置、平台、启动项目及已加载项目的目标框架和引用名称 |
-| `mcp__vs__get_errors` | 读取 VS 当前筛选后的错误列表。可用 `{"file":"App/Program.cs"}` 按解决方案相对路径或绝对路径精确筛选 |
-| `mcp__vs__find_symbols` | 按精确短名查找类型和成员声明，通过签名区分重载 |
-| `mcp__vs__find_references` | 从源码中的具体位置确定符号，在整个解决方案中查找其引用 |
-| `mcp__vs__get_document_symbols` | 列出托管文档或 C++ 索引中的类型、成员和签名，最多 200 条 |
-| `mcp__vs__get_output_window` | 读取 VS 构建或 Test Explorer 输出的末尾，如 `{"source":"test","maxChars":2000}`。默认读取 `build` 的 8192 个 UTF-16 单元，上限 32768 |
-| `mcp__vs__get_job` | 用 `jobId` 查询任务进度、结果、错误及警告，无需再次审批 |
-| `mcp__vs__open_file` | 在 VS 中打开指定的 C#、VB 或 C++ 源码文档，改变编辑器焦点 |
-| `mcp__vs__navigate_to` | 打开文档并把光标定位到指定行列 |
-| `mcp__vs__build_solution` | 经 VS 单次确认，按当前配置构建已保存的解决方案，返回任务编号 |
-| `mcp__vs__run_tests` | 经 VS 单次确认，默认运行 `dotnet test --no-restore`，也可请求 Test Explorer 运行全部测试 |
-| `mcp__vs__cancel_job` | 用任务编号请求取消，包括仍待确认的任务，不再弹窗 |
+| `mcp__vs__get_environment` | VS 进程、解决方案路径和工作区 |
+| `mcp__vs__get_open_files` | 已打开的文档和当前活动文件 |
+| `mcp__vs__get_current_selection` | 选区的路径、范围和文本。无选区时读取光标所在行，包含未保存的编辑 |
+| `mcp__vs__get_solution_info` | 配置、平台、启动项目、已加载项目、目标框架和引用名 |
+| `mcp__vs__get_document_symbols` | 文件中的类型、成员和签名 |
+| `mcp__vs__find_symbols` | 与短名匹配的声明及位置 |
+| `mcp__vs__find_references` | 指定位置的符号及其在解决方案中的引用 |
+| `mcp__vs__get_errors` | VS 筛选后的错误列表。可传 `{"file":"App/Program.cs"}` 精确筛选 |
+| `mcp__vs__get_output_window` | 构建或测试窗格末尾的文本。可传 `{"source":"test","maxChars":2000}` |
+| `mcp__vs__get_job` | 任务进度、状态、结果和错误 |
 
-**0.3.0 有不兼容变更**。15 个工具成功时都在 MCP 文本中返回 JSON。客户端应先处理 JSON-RPC 错误，再检查 `result.isError`。若为真，`result.content[0].text` 是纯文本错误消息。成功时再将它解析为 JSON。解析前三个工具的客户端请改读[编辑器报告字段](docs/protocol.md#editor-queries-in-030)。
+| 操作工具 | 效果 | 额外确认 |
+| --- | --- | --- |
+| `mcp__vs__open_file` | 在编辑器中打开源码文件 | 显式连接 VS 时交给 DSH 询问 |
+| `mcp__vs__navigate_to` | 打开文件并把光标移到指定行列 | 显式连接 VS 时交给 DSH 询问 |
+| `mcp__vs__build_solution` | 请求构建已保存的解决方案 | VS 每次确认 |
+| `mcp__vs__run_tests` | 请求运行 .NET 或 Test Explorer 测试 | VS 每次确认 |
+| `mcp__vs__cancel_job` | 按编号请求取消 | 无需再次确认 |
 
-如果返回了 `warnings` 和 `truncated`，请检查这两个字段。最多列出 200 个项目，每个项目最多列出 100 个引用名称。部分项目系统无法提供所有字段。诊断最多返回 200 条，行列从 1 开始，缺失字段为 `null`。读取错误列表不会启动构建，空列表也不能证明构建通过。
+文件结构、引用查询和导航仅支持已加载项目里的 C#、VB 和 C++ 源码文件。项目、诊断、文件结构和符号查询各有 200 条的上限，每个项目最多列出 100 个引用名。请检查 `warnings` 和 `truncated`。输出默认取 `build` 窗格末尾 8192 个 UTF-16 单元，最多 32768 个，可能跨多次运行。没有可读缓冲区时检查 `status` 和 `warning`。
 
-文件结构和打开文件需要 `file`，导航还需要从 1 开始的 `line` 和 UTF-16 `column`。只接受当前解决方案已加载的 C#、VB 或 C++ 项目源码文档，链接文件有歧义时补充 `project`。显式连接 VS 时，插件会把改变编辑器焦点的两项操作交给 DSH 询问。只读查询不增加审批。
-
-### 请求构建或运行测试
-
-先自行保存改动。每次通过 `build_solution` 或 `run_tests` 启动任务，都要在 VS 单独核对目标和操作。点 **Allow once** 才会执行，关闭窗口视作拒绝。此确认不适用于 Shell 命令或手动运行。项目代码可以读写文件、访问网络，且不经过文件 diff，请只运行可信项目。
-
-`run_tests` 默认运行 `dotnet test --no-restore`。请先还原项目依赖。此方式使用系统 .NET SDK 的默认测试配置，需要支持 TRX 的测试适配器。
-
-要用 VS 原生的“运行所有测试”，传 `{"runner":"test_explorer"}`。VS 需要对应的测试适配器。任务返回本轮计数，具体失败详情请在 Test Explorer 中查看。取消或超时会结束等待，原生运行可能继续，需要停止时请在 Test Explorer 中操作。
-
-启动时传 `{}` 或 `{"timeoutSeconds":600}`，范围 1 到 3600 秒，包含等待审批的时间。用返回的 `{"jobId":"…"}` 每隔几秒调用 `get_job`。处于 `awaiting_approval`、`running` 或 `cancelling` 时继续等待。每个实例一次只能运行一个任务，内存保留最近 16 个。取消可能需要等待 VS 完成，若 `mayStillBeRunning` 为真，请到 VS 核实。
-
-原生构建以 VS 构建事件为准。错误列表受筛选和刷新延迟影响。输出窗格可能包含多次运行，尚无可读缓冲区时检查 `status` 和 `warning`。命令行测试的输出在任务结果里，和 Test Explorer 窗格分开。[任务协议](docs/protocol.md#build-and-test-jobs)列出了各状态和限制。
-
-### 查找某个重载的调用位置
-
-默认搜索 VS 当前工作区中的 C# 和 Visual Basic 代码快照，包括未保存的编辑。以查找 `Demo` 项目里 `Reader.Parse(int)` 的调用位置为例。
-
-1. 用 `{"name":"Parse","project":"Demo"}` 调用 `mcp__vs__find_symbols`。只传短名，不带限定名、括号或通配符。C# 区分大小写，Visual Basic 忽略大小写。`project` 须与项目名完全一致，省略时会搜索所有支持的项目。
-2. 在 `symbols` 中按 `signature` 找到接收整数的重载，把它的位置传给 `mcp__vs__find_references`。例如 `{"file":"Demo/Reader.cs","line":3,"column":17,"project":"Demo"}`。路径可用绝对路径或相对解决方案的路径。行列从 1 开始，列按 UTF-16 代码单元计数。同一个文件链接到多个项目时，用精确项目名 `project` 选定起始文档，结果仍可包含其他项目里的引用。
-
-引用报告用 `symbol` 标明解析到的符号，并在 `references` 中列出引用，排除声明本身。`symbols` 和 `references` 的每条记录均包含 `project`、`language`、`file`、`line`、`column`、`kind` 和 `signature`。分部类可以有多个声明位置。每次搜索最多返回 200 条，评估改动影响前请检查 `truncated` 和 `warnings`。
-
-### 查找 Visual C++ 符号
-
-在装有 **使用 C++ 的桌面开发** 工作负载的 VS 2026 中加载 `.vcxproj`，等待索引就绪。给 `find_symbols` 传 `{"name":"Add","language":"cpp"}`，根据签名选择重载，再把它的 `file`、`line` 和 `column` 传给 `find_references` 或 `navigate_to`。带文件参数的工具根据扩展名识别 C++。索引可能滞后于编辑，引用只返回 VS 确认的位置。调用点有歧义或同名候选超过 8 个时，请从声明位置查询。索引不完整或标识符不受支持时，工具会报告错误。具体限制见[协议](docs/protocol.md)。
+> **0.3.0 客户端迁移**　`get_environment`、`get_open_files` 和 `get_current_selection` 的成功结果已改为 [JSON 字段](docs/protocol.md#editor-queries-in-030)。现在 15 个工具的解析顺序相同。先处理 JSON-RPC 错误，再检查 `result.isError`。为真时 `result.content[0].text` 是纯文本错误，成功时才按 JSON 解析。即使查询成功，返回的任务状态也可能是失败。
 
 ## 哪些改动会被审阅
 
@@ -104,7 +124,7 @@ dsh.cmd --profile web --patch "$patch" --host 127.0.0.1 --port 0
 
 ### 独立插件
 
-如果曾单独安装插件，先停止 DSH，再检查启动器使用的 profile。以下命令会调用 `pnpm`，以 `web` 为例，请按实际情况替换 profile 名称。
+如果曾单独安装 `dsh-plugin-vs-gate`，先停止 DSH，再检查启动器使用的 profile。以下命令会调用 `pnpm`，以 `web` 为例，请按实际情况替换 profile 名称。
 
 ```powershell
 dsh plugin --profile web list "@deepseek-harness-vs/dsh-plugin-vs-gate"
@@ -125,6 +145,17 @@ dsh plugin --profile web add ".\packages\dsh-plugin-vs-gate"
 ```
 
 两种方式通常都通过锁文件发现 VS，可使用 diff 和 MCP 工具。没有显式桥接环境变量时，插件不启用额外的 Shell、新工具和导航提示。构建与测试工具仍须在 VS 内确认。找不到可用桥时，DSH 继续按原有权限规则处理。打开多个 VS 窗口时，建议从目标窗口的菜单启动，并用 `get_environment` 核对实例。
+
+## 排查问题
+
+| 现象 | 优先检查 |
+| --- | --- |
+| DSH 连到了另一个 VS 窗口 | 在目标窗口用菜单新开会话，用 `get_environment` 核对进程和解决方案 |
+| 能查代码，修改时却没有差异窗口 | 在 **Status…** 检查桥、插件路径、启动器和工具调用次数。在 DSH 输出里查找 `entry did not activate` 或 `vs-gate:`，再做一次[拒绝写入测试](#试着拒绝一次写入) |
+| 升级后写入被拒绝 | 核对其他 VS 实例版本，检查 DSH profile 是否还加载了[旧独立插件](#独立插件) |
+| 错误列表为空，构建却失败 | 查看 `get_job` 返回的状态和构建输出。读取错误列表既不会启动构建，也无法证明构建成功 |
+
+通过 **Open log** 查看 `%LOCALAPPDATA%\DeepSeekHarness\vs-extension.log`，其中记录启动信息、审阅决定、工具耗时和错误。[了解扩展能读取哪些数据](SECURITY.md)。
 
 ## 卸载
 

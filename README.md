@@ -1,156 +1,110 @@
-English | [中文](README.zh.md)
-
 # DeepSeek Harness for Visual Studio
 
-Review supported DeepSeek Harness (DSH) edits in Visual Studio's native diff window.
-DSH can inspect your selection, solution, diagnostics and output, locate declarations
-and references in C#, Visual Basic and C++, and request a build or test run.
+**English** · [中文](README.zh.md) · [Install from Marketplace](https://marketplace.visualstudio.com/items?itemName=VSworder.deepseek-harness-vs) · [Download the 0.3.0 VSIX](https://github.com/VSworder/deepseek-harness-visual-studio/releases/download/v0.3.0/DeepSeekHarness.VisualStudio-0.3.0.vsix) · [Changelog](CHANGELOG.md)
 
-This unofficial community extension targets **Visual Studio** on Windows. It is independent
-of DeepSeek. VS Code has its own extensions.
+**Which parts of your solution call `Parse(int)`?** Before you change the method, select its declaration in Visual Studio and ask DeepSeek Harness (DSH) to trace an argument.
 
-## Install and launch
+> Group references to the selected overload by project. Open one caller and explain where its argument comes from. Leave the code unchanged for now.
 
-**0.3.0** uses one x64 VSIX and requires .NET Framework 4.8.
-The table lists installation targets. The manifest excludes VS 2026 18.0–18.9.
+DSH can use Visual Studio to tell `Parse(int)` apart from `Parse(string)` and take you straight to a call site. Once you know what to change, ask DSH for an edit. Review supported edits line by line in the native Visual Studio diff window. Reject a proposal with feedback or accept it to continue through DSH's permission checks.
 
-| Target host | Session window |
-| --- | --- |
-| Visual Studio 2026 18.10 or later within 18.x | Integrated terminal tab |
-| Visual Studio 2022 17.14 | Separate console window |
+[Start a session](#start-a-session) · [Try a review](#try-rejecting-a-write) · [15 MCP tools](#mcp-tools) · [Use your own terminal](#launch-from-your-own-terminal) · [Troubleshooting](#troubleshooting)
 
-We [tested](docs/testing.md) VS 2022 17.14 and VS 2026 18.13 with DSH 0.2.0-rc.2.
-For C++, we verified overloads and cross-file references on VS 2026 with the
-C++ workload. On VS 2022 we checked the missing-workload message and verified
-that C# and Visual Basic queries still worked.
+This unofficial community extension for **Visual Studio** on Windows x64 is independent of DeepSeek.
 
-> **Upgrading?** Close related sessions and update all regular VS installations
-> that use this extension together. They share plugin files. Starting an older
-> installation can replace the shared copy. Updating the VSIX leaves the plugin in your
-> DSH profile unchanged. The 0.3.0 bridge rejects reviews using the old protocol,
-> including those from earlier previews. In each affected profile,
-> [remove the old copy or install the matching version](#standalone-plugin).
-> Restart Visual Studio and DSH before reviewing edits. If you only use the
-> plugin bundled with the VSIX, skip the standalone steps.
+## Start a session
 
-1. Install and configure DSH. You can use `npm install -g @deepseek-ai/dsh`. Make sure
-   Visual Studio can find `dsh.cmd`.
-2. Close Visual Studio and double-click the release asset `DeepSeekHarness.VisualStudio-0.3.0.vsix`.
-   Restart Visual Studio and open a saved solution.
-3. Choose **Tools → DeepSeek Harness → Start session**. DSH Web opens in your default
-   browser. **Keep the terminal running** and press Ctrl+C there to stop the server.
-   If the browser stays closed, open the local URL printed in the terminal.
+One VSIX supports both generations of Visual Studio and requires .NET Framework 4.8. The DSH server runs in the terminal listed below. By default, DSH Web opens in your browser.
 
-For a terminal interface, install `npm install -g @deepseek-harness-tui/dsh-tui` and choose
-**Start TUI session**. The Web launcher works without the optional TUI.
+| Visual Studio | Server window | [Tested version](docs/testing.md) |
+| --- | --- | --- |
+| 2022 17.14 | Separate console | 17.14 |
+| 2026 18.10 and later 18.x releases | Integrated terminal tab | 18.13 |
 
-### Try a review
+> **Upgrading to 0.3.0?** Stop related sessions and update all regular VS installations that use this extension together. Starting an older installation can overwrite the shared plugin files. If you installed `dsh-plugin-vs-gate` separately, [update or remove it](#standalone-plugin) in each affected profile, then restart VS and DSH. The VSIX leaves standalone plugins untouched. The new bridge rejects reviews that use the old protocol, including requests from earlier previews.
 
-Select some code in a throwaway solution and ask DSH to do the following.
+1. **Set up DSH.** Install and configure it locally, for example with `npm install -g @deepseek-ai/dsh`. Make sure Visual Studio can find `dsh.cmd`. We tested with DSH `0.2.0-rc.2`.
+2. **Install the extension.** Use [Marketplace](https://marketplace.visualstudio.com/items?itemName=VSworder.deepseek-harness-vs) or close Visual Studio and double-click the [VSIX](https://github.com/VSworder/deepseek-harness-visual-studio/releases/download/v0.3.0/DeepSeekHarness.VisualStudio-0.3.0.vsix). Restart Visual Studio and open a saved solution.
+3. **Start DSH Web.** Choose **Tools → DeepSeek Harness → Start session**. If the browser stays closed, open the local URL printed in the terminal. Keep the terminal running. Press Ctrl+C there to stop the server.
 
-> Use `mcp__vs__get_current_selection` to explain my selection. Use `write` to create
-> `review-demo.txt` in the solution directory with a one-line summary. Try once and avoid
-> shell commands.
+**Web works without `dsh-tui`.** For a terminal interface, run `npm install -g @deepseek-harness-tui/dsh-tui` and choose **Start TUI session**.
 
-Compare the current file on the left with the proposal on the right. Choose **Reject**,
-give a reason and check that the file stays absent and DSH receives the reason.
-**Accept** lets DSH continue through its other permission and sandbox checks. The DSH tool
-performs the write.
+### Try rejecting a write
 
-If no diff appears, check **Status…** for the bridge, plugin path, launchers and tool call
-counts in this VS process. **Open log** shows startup details, decisions, tool timings and
-errors in `%LOCALAPPDATA%\DeepSeekHarness\vs-extension.log`. Check DSH output for
-`entry did not activate` or `vs-gate:` warnings. Verify review with an actual test edit
-even when the browser opens and MCP tools work.
+Select a few lines in a disposable solution. Check that `review-demo.txt` doesn't exist in the solution directory, then send this prompt to DSH.
 
-## MCP tools
+> Read my selection with `mcp__vs__get_current_selection`. Use only `write` to create `review-demo.txt` in the solution directory with a one-line summary. Try once and avoid shell commands.
 
-| Tool | When to use it |
-| --- | --- |
-| `mcp__vs__get_environment` | Check the connected VS process, solution path and workspace |
-| `mcp__vs__get_open_files` | List open documents and identify the active file |
-| `mcp__vs__get_current_selection` | Read the selection with file and line range, or the caret line. Includes unsaved edits |
-| `mcp__vs__get_solution_info` | Before choosing a build target or changing dependencies, inspect configuration, platform, startup projects, loaded projects, target frameworks and reference names |
-| `mcp__vs__get_errors` | Read the currently filtered VS Error List. Optionally pass `{"file":"App/Program.cs"}` for an exact solution-relative or absolute path |
-| `mcp__vs__find_symbols` | Find type and member declarations by exact short name and compare overloads by signature |
-| `mcp__vs__find_references` | Find uses of the symbol at a specific source position across the solution |
-| `mcp__vs__get_document_symbols` | Inspect up to 200 declarations from the managed document or C++ index |
-| `mcp__vs__get_output_window` | Read the tail of the Build or Test Explorer pane with e.g. `{"source":"test","maxChars":2000}`. Defaults to `build` and 8192 UTF-16 units, maximum 32768 |
-| `mcp__vs__get_job` | Poll for progress, results and errors by job ID without another prompt |
-| `mcp__vs__open_file` | Bring a loaded C#, VB or C++ source file into focus in the editor |
-| `mcp__vs__navigate_to` | Move the caret to a specific source position |
-| `mcp__vs__build_solution` | Request a VS build of the saved solution in its current configuration |
-| `mcp__vs__run_tests` | Request `dotnet test --no-restore` (default) or Test Explorer's Run All Tests |
-| `mcp__vs__cancel_job` | Request cancellation of one job, even while awaiting approval, without a second prompt |
+Visual Studio shows the on-disk text on the left and the proposal on the right. For a new file, the left pane is empty. Enter “Skip this file for now” in **Reason**, then choose **Reject**. Check that DSH received your feedback and that the file is still absent.
 
-**Breaking change in 0.3.0** — All 15 tools return JSON in MCP text on success.
-Handle any JSON-RPC error first, then check `result.isError`. If true,
-`result.content[0].text` contains a plain-text error. Otherwise, parse it as
-JSON. Clients parsing the first three tools must switch to the
-[editor report fields](docs/protocol.md#editor-queries-in-030).
+**Accept** lets DSH continue its other permission and sandbox checks. The DSH tool performs the write. The diff uses the file on disk, which may differ from unsaved edits in the editor.
 
-Check `warnings` and `truncated` when present. The project report lists up to 200
-loaded projects and 100 reference names per project where the project system
-exposes them. The diagnostics report returns up to 200
-matching entries with 1-based positions and `null` for missing fields. It never starts a
-build. An empty list does not establish that a build passed.
-
-For the outline and editor tools, supply `file` and, for navigation, 1-based `line` and
-UTF-16 `column`. Only loaded C#, VB or C++ project documents are eligible. Use `project` for
-ambiguous linked files. With an explicit bridge the plugin asks DSH before either
-focus-changing operation. Read-only calls add no approval step.
-
-### Request a build or test run
-
-Save changes first. Each run through `build_solution` or `run_tests` needs separate
-approval in VS. Check the solution and operation before choosing **Allow once**.
-Closing the prompt rejects the request. This VS prompt does not cover shell commands
-or manual runs. Only run trusted projects. Project code can read or write files and
-access the network outside diff review.
-
-By default `run_tests` uses `dotnet test --no-restore`. Restore the projects first.
-This runner uses the system .NET SDK's default test configuration and requires an
-adapter that produces TRX.
-
-For native **Run All Tests**, pass `{"runner":"test_explorer"}`. VS must have the
-relevant test adapters. Results summarize the observed run. Check Test Explorer
-for individual failures. Cancellation or timeout stops observation and leaves any
-ongoing native run under your control. Use Stop in Test Explorer to end it.
-
-Pass `{}` or `{"timeoutSeconds":600}`. The limit is 1–3600 seconds including approval.
-Poll `get_job` every few seconds with `{"jobId":"…"}` while the state is
-`awaiting_approval`, `running` or `cancelling`. One job can run per instance. The bridge
-retains the last 16 in memory. VS can take time to cancel. Check VS if the result says
-`mayStillBeRunning`.
-
-VS build events determine the outcome. The Error List can lag or hide items. Output
-panes can span multiple runs. Check `status` and `warning` when a buffer is unavailable.
-The separate CLI test process returns its output with the job. See the
-[job protocol](docs/protocol.md#build-and-test-jobs) for states and limitations.
+## From references to tests
 
 ### Find the callers of one overload
 
-Managed searches use the current Visual Studio workspace snapshot for C# and Visual Basic,
-including unsaved edits. Suppose you want to find calls to `Reader.Parse(int)` in a
-solution with a project named `Demo`.
+Suppose the `Demo` project defines two overloads of `Reader.Parse`. To trace just `Reader.Parse(int)`, ask DSH to follow three steps.
 
-1. Call `mcp__vs__find_symbols` with `{"name":"Parse","project":"Demo"}`. Use a short
-   name without qualifiers, parentheses or wildcards. C# matches case exactly. Visual
-   Basic ignores case. Supply an exact project name or omit `project` to search all
-   supported projects.
-2. In `symbols`, choose the row whose `signature` takes an integer. Pass its position to
-   `mcp__vs__find_references`, for example
-   `{"file":"Demo/Reader.cs","line":3,"column":17,"project":"Demo"}`.
-   Use an absolute or solution-relative file path. Lines and columns start at 1.
-   Columns count UTF-16 code units. For a linked file, `project` selects the starting
-   document by exact project name. The search can still return uses in other projects.
+| Step | Tool and input | What to look for |
+| --- | --- | --- |
+| Find the declaration | `find_symbols` with `{"name":"Parse","project":"Demo"}` | Choose the integer overload by `signature` |
+| Find its uses | `find_references` with that declaration's `file`, `line` and `column` | Verify the resolved `symbol`, then read `references`. The list excludes declarations |
+| Inspect a caller | `navigate_to` with the position of one reference | VS opens the file and moves the caret to the call site |
 
-The reference report identifies the resolved `symbol` and lists its `references`,
-excluding declarations.
-Each `symbols` or `references` row includes `project`, `language`, `file`, `line`, `column`,
-`kind` and `signature`. A partial class can have several declaration locations.
-Each search returns up to 200 rows. Check `truncated` and `warnings` before using the
-results to estimate the impact of a change.
+Pass the exact short name `Parse`. Omit `project` to find declarations across projects. A position might look like `{"file":"Demo/Reader.cs","line":3,"column":17,"project":"Demo"}`. Use the coordinates from your own result. Paths can be absolute or solution-relative. Lines and columns start at 1. Columns count UTF-16 code units. For linked files, use an exact `project` name to select the starting document. References can still come from other projects.
+
+**C# and Visual Basic** use the current Roslyn workspace by default, including unsaved edits. C# names are case-sensitive. VB ignores case. Partial classes can have multiple declaration sites.
+
+**Visual C++** requires a loaded `.vcxproj` in VS 2026 with **Desktop development with C++**. Wait for indexing, then pass `{"name":"Add","language":"cpp"}` to `find_symbols`. Omit `language` for file queries and navigation. Those tools infer it from the file extension. The index can lag edits. Results include only references confirmed by VS. Starting from a usage checks at most eight candidates. If a result is ambiguous, start from a declaration. [See C++ limits](docs/protocol.md#source-queries-and-navigation).
+
+We verified C++ overloads and cross-file references on VS 2026. On VS 2022 we checked the missing-workload message and verified that C# and VB queries still worked.
+
+### Request a build or test run
+
+Save your changes first. After editing `Parse`, for example, try asking DSH to diagnose a build.
+
+> Use `build_solution` to build the current solution and wait for the job to finish. If it fails, use the build output and Error List to explain the first error. Don't fix anything or switch to shell commands.
+
+Check the solution and operation in Visual Studio. Choose **Allow once** to proceed. **Visual Studio asks again for every new build or test run through these tools.** Closing the prompt rejects the request. This prompt doesn't cover manual runs or shell commands. Project code can change files and access the network outside the DSH sandbox. **Approve only trusted projects.**
+
+| Operation | How it runs | Where to look |
+| --- | --- | --- |
+| Build | `build_solution` uses the current VS configuration | VS build events determine the result. The Error List can lag or hide items |
+| .NET tests | `run_tests` defaults to `dotnet test --no-restore`. Restore dependencies first | The system .NET SDK uses its default test configuration and needs an adapter that produces TRX reports. The job includes CLI output and test counts |
+| Native VS tests | `run_tests` with `{"runner":"test_explorer"}` runs all tests with the installed adapters | The job summarizes this run. Check Test Explorer for individual failures |
+
+Starting a job returns a `jobId` immediately. Poll `get_job` every few seconds with `{"jobId":"…"}` while the state is `awaiting_approval`, `running` or `cancelling`. The default timeout is 600 seconds including approval. You can pass `{"timeoutSeconds":600}` with a value from 1 to 3600. Each VS process allows one active extension job and keeps the last 16 jobs in memory.
+
+**Cancellation depends on the runner.** Call `cancel_job` with the same ID to withdraw a pending request. Cancellation or timeout stops the private `dotnet` test process tree. Once Test Explorer receives the command, cancellation or timeout only stops the bridge's wait. Use Stop in Test Explorer to end the run. A VS build can also take time to stop. Check `result.mayStillBeRunning` and the IDE before retrying. [See the job protocol](docs/protocol.md#build-and-test-jobs).
+
+## MCP tools
+
+DSH prefixes each tool name with `mcp__vs__`. These 10 read-only calls add no approval step.
+
+| Read-only tool | What it returns |
+| --- | --- |
+| `mcp__vs__get_environment` | VS process, solution path and workspace |
+| `mcp__vs__get_open_files` | Open documents and the active file |
+| `mcp__vs__get_current_selection` | Selection path, range and text, or the caret line. Includes unsaved edits |
+| `mcp__vs__get_solution_info` | Configuration, platform, startup projects, loaded projects, target frameworks and reference names |
+| `mcp__vs__get_document_symbols` | Types, members and signatures in a file |
+| `mcp__vs__find_symbols` | Declarations and locations matching an exact short name |
+| `mcp__vs__find_references` | The symbol at a source position and its uses in the solution |
+| `mcp__vs__get_errors` | Filtered VS Error List. Pass `{"file":"App/Program.cs"}` for an exact file match |
+| `mcp__vs__get_output_window` | Tail of the Build or Test Explorer pane. Try `{"source":"test","maxChars":2000}` |
+| `mcp__vs__get_job` | Job progress, state, result and errors |
+
+| Action tool | Effect | Additional approval |
+| --- | --- | --- |
+| `mcp__vs__open_file` | Focus a source file in the editor | Requests DSH approval with an explicit VS connection |
+| `mcp__vs__navigate_to` | Open the file and move the caret to a line and column | Requests DSH approval with an explicit VS connection |
+| `mcp__vs__build_solution` | Request a build of the saved solution | VS asks on every run |
+| `mcp__vs__run_tests` | Request a .NET or Test Explorer run | VS asks on every run |
+| `mcp__vs__cancel_job` | Request cancellation by job ID | No second prompt |
+
+Outlines, reference queries and navigation require C#, VB or C++ source files in loaded projects. Project, diagnostic, outline and symbol reports each have a 200-row limit. Project reports include up to 100 reference names per project. Check `warnings` and `truncated`. Output defaults to the last 8192 UTF-16 units of the `build` pane, with a maximum of 32768. It can span several runs. Check `status` and `warning` if a buffer is unavailable.
+
+> **Upgrading a client to 0.3.0?** Success responses for `get_environment`, `get_open_files` and `get_current_selection` now use [JSON fields](docs/protocol.md#editor-queries-in-030). For all 15 tools, handle any JSON-RPC error first, then check `result.isError`. When true, `result.content[0].text` contains a plain-text error. Parse the text as JSON only on success. A successful poll can still report a failed job.
 
 ## What gets reviewed
 
@@ -183,7 +137,7 @@ dsh.cmd --profile web --patch "$patch" --host 127.0.0.1 --port 0
 
 ### Standalone plugin
 
-If you installed the plugin separately, stop DSH and check the profile your
+If you installed `dsh-plugin-vs-gate` separately, stop DSH and check the profile your
 launcher uses. The commands below use `pnpm` and the `web` profile. Substitute
 the actual profile name if needed.
 
@@ -219,16 +173,16 @@ tools still require confirmation in VS.
 If no bridge is reachable, normal DSH policy applies. With multiple VS instances,
 start from the intended window's menu and confirm the connection with `get_environment`.
 
-## Visual C++ queries
+## Troubleshooting
 
-Use VS 2026 with **Desktop development with C++**. Load a `.vcxproj` and wait
-for indexing. Pass `{"name":"Add","language":"cpp"}`
-to `find_symbols`, then use the selected overload's `file`, `line` and `column`
-for `find_references` or `navigate_to`. File-based tools infer C++ from the
-extension. The Visual C++ index can lag edits. Only confirmed native references
-are returned. Start at a declaration if a usage is ambiguous or the name has
-more than eight candidates. Unsupported names and incomplete indexes can yield
-a tool error. See the [protocol](docs/protocol.md) for limits.
+| Symptom | First check |
+| --- | --- |
+| DSH connects to a different VS window | Start a new session from the intended window's menu. Check the process and solution with `get_environment` |
+| Queries work but no diff appears | Check the bridge, plugin path, launchers and tool counts in **Status…**. Look for `entry did not activate` or `vs-gate:` in DSH output, then [try rejecting a write](#try-rejecting-a-write) |
+| Writes are blocked after upgrading | Check your other VS installations and look for an [older standalone plugin](#standalone-plugin) in the DSH profile |
+| The Error List is empty but the build failed | Check the state returned by `get_job` and read the build output. Reading the Error List neither starts a build nor verifies success |
+
+**Open log** shows startup details, review decisions, tool timings and errors in `%LOCALAPPDATA%\DeepSeekHarness\vs-extension.log`. [Learn what data the extension can read](SECURITY.md).
 
 ## Uninstall
 
