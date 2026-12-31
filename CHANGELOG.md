@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.6.0
+
+This release includes the 0.4.0 and 0.5.0 local previews below. Since 0.3.0
+the tool count has grown from 15 to 30, including 25 read-only queries.
+Update all VS installations and [any standalone gate](README.md#standalone-plugin)
+together. Manual launchers need the 0.6.0 patch path. Custom MCP clients
+need the [new endpoint and workspace header](docs/protocol.md).
+
+- Reject edits that cannot be matched or inserted at the reviewed position. A later file change during DSH approval could previously make an unreviewed edit executable.
+- Read source around a line without opening a tab. An open editor takes precedence over disk.
+- Report diagnostics observed between VS build events separately from the shared output and Error List.
+- Compare C# and VB compiler diagnostics for proposed in-memory edits with `preview_compile`.
+- Trace possible test callers with `find_related_tests` without starting discovery or tests.
+- Page through a retained snapshot of symbol and reference matches in C#, VB and Visual C++.
+- Read resolved NuGet versions and constraints from a local restore with `get_nuget_dependencies`.
+- Inspect generated source evidence with `get_source_origin`.
+- Combine the owners and downstream build impact of up to 32 files in one dependency query.
+
+## 0.5.0 (local preview)
+
+- Inspect the loaded projects that own a file and follow the shortest downstream build dependency paths.
+- Query the Visual C++ browsing index for direct includes, includers and affected files in one project configuration.
+- Warn when Visual C++ returns no confirmed references. Its reference index can lag discarded edits.
+- Target a loaded project with `build_solution`. Review the target and VS dependencies before each run and check observed project configurations afterward.
+- Preview C# and Visual Basic renames and supported Roslyn code actions as text edits without modifying the workspace.
+- Compare filtered Error List snapshots with `get_errors` and `since`.
+- Select a .NET project or method and rerun failed methods from a retained job. Check scope in VS for each new run.
+- Match failed Test Explorer data rows by name. Include the dotnet exit code in cached result queries.
+
+## 0.4.0 (local preview)
+
+- Added DSH 0.4 compatibility, including the host's `apply_patch` parser.
+  Update the VSIX and gate together. In-workspace review requests now require
+  `continue-v2`. The VSIX never updates a separately installed plugin.
+- Scoped MCP connections to a workspace and solution lifetime. The new `/mcp/v2` endpoint requires `x-dsh-vs-cwd`. Ambiguous discovery requires choosing a VS instance. Manual launchers must use the versioned patch path.
+- Revalidate file intents after sandbox approval and resolve home paths through DSH. Require the original snapshot version for document paging. Keep assertion details out of test listings.
+- Review all paths in one patch, block unsaved or stale proposals and
+  withdraw queued or open reviews when DSH cancels the call.
+- Added nine read-only tools for symbol details, implementations, direct
+  calls, live document text, C++ compilation settings, project dependencies,
+  cached tests, failure details and code action titles.
+
 ## 0.3.0
 
 Changes since the last public release, 0.2.2, include the three local previews below.

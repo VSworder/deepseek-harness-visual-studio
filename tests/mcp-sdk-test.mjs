@@ -1,4 +1,4 @@
-// Protocol smoke test: drives the Visual Studio bridge's /mcp endpoint with the exact
+// Protocol smoke test: drives the Visual Studio bridge's /mcp/v2 endpoint with the exact
 // MCP client library DeepSeek Harness uses, so the handshake, tool listing and a tool
 // call are verified against a real client rather than a hand-rolled approximation.
 //
@@ -14,8 +14,8 @@ if (!port || !token) {
   process.exit(2);
 }
 
-const transport = new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}/mcp`), {
-  requestInit: { headers: { 'x-dsh-vs-authorization': token } },
+const transport = new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}/mcp/v2`), {
+  requestInit: { headers: { 'x-dsh-vs-authorization': token, 'x-dsh-vs-cwd': encodeURIComponent(process.cwd()) } },
 });
 
 const client = new Client({ name: 'mcp-sdk-test', version: '1.0.0' });

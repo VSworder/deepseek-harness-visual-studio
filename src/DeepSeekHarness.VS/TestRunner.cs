@@ -7,14 +7,17 @@ namespace DeepSeekHarness.VS
 {
     internal static class TestRunner
     {
-        public static async Task<JobResult> RunAsync(string solution, Action<string> progress, CancellationToken token)
+        public static async Task<JobResult> RunAsync(string solution, Action<string> progress, CancellationToken token,
+            TestSelection selection = null)
         {
             if (!File.Exists(solution) || !Path.IsPathRooted(solution) ||
                 (!solution.EndsWith(".sln", StringComparison.OrdinalIgnoreCase) &&
                  !solution.EndsWith(".slnx", StringComparison.OrdinalIgnoreCase)))
                 throw new ArgumentException("Tests require a saved .sln or .slnx file.");
 
-            var report = new TestReports { solution = Path.GetFullPath(solution) };
+            var report = new TestReports { solution = Path.GetFullPath(solution), selection = selection ?? new TestSelection() };
+            if (!File.Exists(report.selection.Target(report.solution)))
+                throw new InvalidOperationException("The selected test target no longer exists.");
             var directory = Path.Combine(Path.GetTempPath(), "dsh-tests-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(directory);
             try

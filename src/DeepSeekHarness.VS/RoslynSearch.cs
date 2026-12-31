@@ -16,12 +16,17 @@ namespace DeepSeekHarness.VS
     internal static class RoslynSearch
     {
         public static async Task<string> RunAsync(IServiceProvider services, SourceOperation operation,
-            IReadOnlyDictionary<string, string> arguments, CancellationToken token)
+            IReadOnlyDictionary<string, string> arguments, CancellationToken token, ActionPreviews previews = null,
+            SearchPages pages = null)
         {
             bool fileOnly = operation == SourceOperation.Open || operation == SourceOperation.Outline;
-            var query = SearchQuery.Parse(operation != SourceOperation.Declarations, arguments, fileOnly);
+            var query = operation == SourceOperation.Preview ? null :
+                SearchQuery.Parse(operation != SourceOperation.Declarations, arguments, fileOnly, pages);
+            token.ThrowIfCancellationRequested();
+            if (query?.Cursor != null) return pages.Next(query);
             await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync(token);
-            if (query.Cpp) return await CppSearch.RunAsync(services, operation, query, token);
+            token.ThrowIfCancellationRequested();
+            if (query?.Cpp == true) return await CppSearch.RunAsync(services, operation, query, token);
             var model = services.GetService(typeof(SComponentModel)) as IComponentModel;
             var workspace = model?.GetService<VisualStudioWorkspace>();
             if (workspace == null)
@@ -30,6 +35,31 @@ namespace DeepSeekHarness.VS
             // Use one immutable snapshot, including any unsaved editor buffers.
             var solution = workspace.CurrentSolution;
             await TaskScheduler.Default;
+            if (operation == SourceOperation.Preview)
+            {
+                var report = await PreviewTool.ComputeAsync(solution, arguments, previews, token).ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
+                if (!ReferenceEquals(solution, workspace.CurrentSolution))
+                    throw new InvalidOperationException("The solution changed during preview. Repeat on the current source.");
+                return report;
+            }
+            if (SemanticTool.Handles(operation))
+            {
+                var document = ResolveDocument(solution, query);
+                if (operation == SourceOperation.CodeActions)
+                {
+                    var text = await document.GetTextAsync(token).ConfigureAwait(false);
+                    bool CurrentContext() => ReferenceEquals(solution, workspace.CurrentSolution) &&
+                        (document.GetLinkedDocumentIds().Length == 0 ||
+                         workspace.GetDocumentIdInCurrentContext(text.Container) == document.Id);
+                    if (!CurrentContext())
+                        throw new InvalidOperationException("The editor project or solution changed. Check the active context and retry.");
+                    return await SuggestedActions.ReadAsync(services, solution.FilePath, document.FilePath,
+                        document.Project.Name, query, token, CurrentContext, solution, previews).ConfigureAwait(false);
+                }
+                var symbol = await ResolveSymbolAsync(document, query, token).ConfigureAwait(false);
+                return await SemanticQueries.RunAsync(operation, document, symbol, query, token).ConfigureAwait(false);
+            }
             if (fileOnly || operation == SourceOperation.Navigate)
             {
                 var document = ResolveDocument(solution, query);
@@ -64,7 +94,7 @@ namespace DeepSeekHarness.VS
                 // the same use. Count a source position once per signature.
                 if (!seen.Add((project.Id, location.SourceTree, location.SourceSpan.Start, kind, signature)))
                     return true;
-                if (hits.Count == SearchReports.Limit) return false;
+                if (hits.Count == query.CollectionLimit) return false;
                 hits.Add(new SearchHit
                 {
                     project = project.Name, language = project.Language, file = span.Path,
@@ -75,7 +105,7 @@ namespace DeepSeekHarness.VS
             }
 
             string Render(bool truncated) =>
-                SearchReports.Render(references, solution.FilePath, symbol, hits, warnings, truncated);
+                SearchReports.Render(references, solution.FilePath, symbol, hits, warnings, truncated, query);
 
             if (!references)
             {
@@ -154,7 +184,7 @@ namespace DeepSeekHarness.VS
         private static bool Supported(Project project) => project.SupportsCompilation &&
             (project.Language == LanguageNames.CSharp || project.Language == LanguageNames.VisualBasic);
 
-        private static async Task<ISymbol> ResolveSymbolAsync(Document document, SearchQuery query,
+        internal static async Task<ISymbol> ResolveSymbolAsync(Document document, SearchQuery query,
             CancellationToken token)
         {
             var text = await document.GetTextAsync(token).ConfigureAwait(false);

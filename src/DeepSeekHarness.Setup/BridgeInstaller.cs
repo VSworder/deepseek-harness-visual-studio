@@ -59,7 +59,11 @@ namespace DeepSeekHarness.Setup
         /// day. Owning the plugin removes the borrowed loader, the format translation, and
         /// the silent failure together.
         /// </remarks>
-        public static string PluginDirectory => Path.Combine(RootDirectory, "dsh-plugin");
+        // Keep the mount and both module files out of the shared paths used
+        // by older VSIX builds. A second VS process can start at any time.
+        private const string GateVersion = "0.6.0";
+        public static string PluginDirectory => GateDirectory(HookDirectory);
+        internal static string GateDirectory(string hooks) => Path.Combine(hooks, "gates", GateVersion);
 
         /// <summary>Manifest of the installed plugin.</summary>
         public static string PluginManifestPath => Path.Combine(PluginDirectory, "package.json");
@@ -71,12 +75,13 @@ namespace DeepSeekHarness.Setup
         /// Patch file handed to DSH with <c>--patch</c>. It mounts the hook bridge onto the
         /// profile the user already runs.
         /// </summary>
-        public static string HookPatchPath => Path.Combine(HookDirectory, "dsh-patch.yml");
+        public static string HookPatchPath => Path.Combine(PluginDirectory, "dsh-patch.yml");
 
-        // Each VS process has its own endpoint. A shared start.cmd can be
-        // overwritten by the last VS instance to open a solution.
-        public static string StartScriptPath => Path.Combine(HookDirectory,
-            "start-" + System.Diagnostics.Process.GetCurrentProcess().Id + ".cmd");
+        // Terminal profile resolution can finish after another solution opens
+        // in the same process. An old profile must never pick up the new token.
+        public static string StartScriptPath { get; private set; } = NewLauncherPath();
+        internal static string NewLauncherPath() => Path.Combine(HookDirectory,
+            "start-" + System.Diagnostics.Process.GetCurrentProcess().Id + "-" + Guid.NewGuid().ToString("N") + ".cmd");
 
         /// <summary>Writes the plugin, patch and per-instance launcher.</summary>
         /// <param name="pluginSource">Contents of the gate plugin's module, embedded in the VSIX.</param>
@@ -93,16 +98,62 @@ namespace DeepSeekHarness.Setup
 
             // No BOM. Node reads the module as UTF-8 by definition, and a BOM would become
             // part of the first token.
-            File.WriteAllText(PluginEntryPath, pluginSource, Utf8NoBom);
-            File.WriteAllText(PluginManifestPath, string.IsNullOrWhiteSpace(pluginManifest) ? BuildPluginManifest() : pluginManifest, Utf8NoBom);
-            File.WriteAllText(HookPatchPath, BuildPatch(bridgePort, bridgeToken), Utf8NoBom);
-            File.WriteAllText(StartScriptPath, BuildStartScript(bridgePort, bridgeToken), Utf8NoBom);
+            InstallGate(PluginDirectory, pluginSource, pluginManifest);
+            var script = NewLauncherPath();
+            Publish(script, BuildStartScript(bridgePort, bridgeToken));
+            StartScriptPath = script;
 
             // Remove what the previous design installed. Leaving a PowerShell hook behind
             // would keep a file the harness could still be told to execute, and the user has
             // no reason to know it is there.
             RemoveIfPresent(Path.Combine(HookDirectory, "vs-permission-hook.ps1"));
             RemoveIfPresent(Path.Combine(HookDirectory, "settings.json"));
+        }
+
+        internal static void InstallGate(string directory, string source, string manifest)
+        {
+            Directory.CreateDirectory(directory);
+            var entry = Path.Combine(directory, "index.js");
+            Publish(entry, source);
+            Publish(Path.Combine(directory, "package.json"), EffectiveManifest(manifest));
+            Publish(Path.Combine(directory, "dsh-patch.yml"), BuildPatchFor(entry));
+        }
+
+        private static string EffectiveManifest(string manifest) =>
+            string.IsNullOrWhiteSpace(manifest) ? BuildPluginManifest() : manifest;
+
+        private static bool Matches(string path, string expected) =>
+            File.Exists(path) && File.ReadAllBytes(path).SequenceEqual(Utf8NoBom.GetBytes(expected));
+
+        // Never truncate a module currently being loaded by the other IDE.
+        private static void Publish(string path, string text)
+        {
+            if (Matches(path, text)) return;
+            var staging = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                File.WriteAllText(staging, text, Utf8NoBom);
+                if (File.Exists(path)) File.Replace(staging, path, null);
+                else File.Move(staging, path);
+            }
+            catch (IOException) when (Matches(path, text)) { /* Concurrent identical install. */ }
+            finally { File.Delete(staging); }
+        }
+
+        public static void VerifyLaunch(string source, string manifest, int port, string token)
+        {
+            VerifyGate(PluginDirectory, source, manifest);
+            if (!Matches(StartScriptPath, BuildStartScript(port, token)))
+                throw new InvalidOperationException("The VS launcher changed. Restart this Visual Studio instance.");
+        }
+
+        internal static void VerifyGate(string directory, string source, string manifest)
+        {
+            var entry = Path.Combine(directory, "index.js");
+            if (!Matches(entry, source) ||
+                !Matches(Path.Combine(directory, "package.json"), EffectiveManifest(manifest)) ||
+                !Matches(Path.Combine(directory, "dsh-patch.yml"), BuildPatchFor(entry)))
+                throw new InvalidOperationException("The VS gate or mount changed. Restart this Visual Studio instance.");
         }
 
         private static void RemoveIfPresent(string path)
@@ -120,7 +171,7 @@ namespace DeepSeekHarness.Setup
         {
             return "{\n" +
                    "  \"name\": \"@deepseek-harness-vs/dsh-plugin-vs-gate\",\n" +
-                   "  \"version\": \"0.3.0\",\n" +
+                   "  \"version\": \"" + GateVersion + "\",\n" +
                    "  \"private\": true,\n" +
                    "  \"type\": \"module\",\n" +
                    "  \"main\": \"index.js\",\n" +
@@ -171,10 +222,13 @@ namespace DeepSeekHarness.Setup
         }
 
         internal static string BuildPatch(int bridgePort = 0, string bridgeToken = null)
+            => BuildPatchFor(PluginEntryPath);
+
+        private static string BuildPatchFor(string entry)
         {
             // The plugin itself mounts the MCP client. Never write an empty
             // patch that makes a session look ready without loading the gate.
-            var gate = BuildPluginSection();
+            var gate = BuildPluginSection(entry);
             if (gate == null) throw new InvalidOperationException("Cannot mount the VS gate plugin.");
             return Header() + "\n" + gate;
         }
@@ -206,11 +260,11 @@ namespace DeepSeekHarness.Setup
         /// and carries on. The gate was absent for exactly that reason while the MCP entry in
         /// the same patch kept working.
         /// </remarks>
-        private static string BuildPluginSection()
+        private static string BuildPluginSection(string entry)
         {
-            if (!File.Exists(PluginEntryPath)) return null;
+            if (!File.Exists(entry)) return null;
 
-            var url = DshLocator.ToFileUrl(PluginEntryPath);
+            var url = DshLocator.ToFileUrl(entry);
             if (string.IsNullOrEmpty(url)) return null;
 
             // No approval override here, deliberately. An earlier version forced
@@ -221,7 +275,7 @@ namespace DeepSeekHarness.Setup
             // needs the approval channel and leaves that policy alone.
             return "- insert:\n" +
                    "    - id: vs-gate\n" +
-                   "      name: '" + url + "'\n";
+                   "      name: '" + YamlSingleQuoted(url) + "'\n";
         }
     }
 }

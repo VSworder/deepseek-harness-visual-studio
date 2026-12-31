@@ -160,6 +160,63 @@ internal static class SearchReportsTests
               (int)((Json)capped[199])["line"] == 200, "sort before truncating " + field);
     }
 
+    private static void CheckPages(bool references)
+    {
+        var now = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        var pages = new SearchPages(() => now);
+        var args = references ? Location() : new Args { ["name"] = "Run" };
+        SearchQuery Query(Args fields) => SearchQuery.Parse(references, fields, pages: pages);
+        var props = (Json)Parse(SearchQuery.Schema(references, paged: true))["properties"];
+        Check((int)((Json)props["pageSize"])["maximum"] == 200 && props.ContainsKey("cursor"), "paging schema");
+        foreach (string size in new[] { "-1", "0", "201", "1.5", "2147483648" })
+            Reject(() => Query(new Args(args) { ["pageSize"] = size }), "pageSize");
+        Reject(() => SearchQuery.Parse(references, new Args(args) { ["pageSize"] = "2" }), "pageSize");
+        Reject(() => Query(new Args(args) { ["cursor"] = "123" }), "cursor");
+        var root = Hit(9);
+        var hits = Enumerable.Range(1, 403).Select(i => Hit(i)).ToArray();
+        var field = references ? "references" : "symbols";
+        Json Render(IEnumerable<SearchHit> locations, bool partial = false) => Parse(SearchReports.Render(
+            references, Solution, root, locations, new[] { "note" }, partial, Query(args)));
+        var first = Render(hits.Reverse().Concat(hits));
+        Check((bool)first["truncated"] && !(bool)first["incomplete"] && (int)first["snapshotCount"] == 403,
+            "page boundary differs from source truncation");
+        var cursor = (string)first["nextCursor"];
+        var resume = new Args(args) { ["cursor"] = cursor };
+        Reject(() => pages.Next(Query(new Args(resume) { ["pageSize"] = "3" })), "cursor");
+        Reject(() => pages.Next(Query(new Args(resume) { ["project"] = "App" })), "cursor");
+        Reject(() => pages.Next(Query(new Args(resume) { [references ? "column" : "name"] = references ? "7" : "Go" })), "cursor");
+        var other = references ? new Args { ["name"] = "Run" } : Location();
+        other["cursor"] = cursor;
+        Reject(() => pages.Next(SearchQuery.Parse(!references, other, pages: pages)), "cursor");
+        Reject(() => new SearchPages().Next(Query(resume)), "cursor");
+        hits[200].line = 999;
+        root.line = 777;
+        var text = pages.Next(Query(resume));
+        Check(text == pages.Next(Query(resume)), "stable retry");
+        var second = Parse(text);
+        Check((int)second["offset"] == 200 && (string)first["capturedAtUtc"] == (string)second["capturedAtUtc"],
+            "same snapshot");
+        if (references) Check((int)((Json)second["symbol"])["line"] == 9, "copied anchor");
+        var last = Parse(pages.Next(Query(new Args(args) { ["cursor"] = (string)second["nextCursor"] })));
+        Check(!(bool)last["truncated"] && last["nextCursor"] == null && (int)last["offset"] == 400, "last page");
+        var lines = new[] { first, second, last }.SelectMany(page => (object[])page[field]).Cast<Json>().Select(row => (int)row["line"]);
+        Check(lines.SequenceEqual(Enumerable.Range(1, 403)), "snapshot detached, deduplicated and sorted across pages");
+        now = now.AddMinutes(2);
+        Reject(() => pages.Next(Query(resume)), "cursor");
+        cursor = (string)Render(hits)["nextCursor"];
+        for (int i = 0; i < SearchPages.Capacity; i++) Render(hits);
+        Reject(() => pages.Next(Query(new Args(args) { ["cursor"] = cursor })), "cursor");
+        var many = Render(Enumerable.Range(1, SearchPages.MaxRows + 1).Select(i => Hit(i)));
+        Check((bool)many["incomplete"] && (int)many["snapshotCount"] == SearchPages.MaxRows, "collection limit");
+        args["pageSize"] = "1";
+        var partial = Render(new[] { Hit(1), Hit(2) }, true);
+        var rest = Parse(pages.Next(Query(new Args(args) { ["cursor"] = (string)partial["nextCursor"] })));
+        Check((bool)rest["truncated"] && (bool)rest["incomplete"] && rest["nextCursor"] == null, "upstream truncation on final page");
+        var longText = new string('x', 16384);
+        var huge = Render(Enumerable.Range(1, 80).Select(i => Hit(i, signature: longText)));
+        Check((bool)huge["incomplete"] && (int)huge["snapshotCount"] < 64, "retained text budget");
+    }
+
     private static int Main()
     {
         try
@@ -176,6 +233,8 @@ internal static class SearchReportsTests
             CheckQueries();
             CheckReports(false);
             CheckReports(true);
+            CheckPages(false);
+            CheckPages(true);
             Console.WriteLine(_checks + " search report checks passed.");
             return 0;
         }

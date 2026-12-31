@@ -71,7 +71,7 @@ internal static class Harness
             {
                 var expected = string.Equals(request.FilePath, fixture, StringComparison.OrdinalIgnoreCase)
                     && request.CallId == "gate-probe" && request.NewContents == "probe";
-                Console.Error.WriteLine("[fixture] diff " + expected);
+                Console.Error.WriteLine("[fixture] " + (request.IsRecheck ? "check " : "diff ") + expected);
                 return Task.FromResult(expected ? PermissionDecision.Accepted()
                     : PermissionDecision.Rejected("unexpected test proposal"));
             };

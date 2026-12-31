@@ -1,4 +1,4 @@
-// Exercise the real workspace via the authenticated /mcp endpoint. No model needed.
+// Exercise the real workspace via the authenticated /mcp/v2 endpoint. No model needed.
 // Use --create <empty directory>, open Probe.sln in VS, then --check <lock file>.
 import assert from 'node:assert/strict';
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -10,7 +10,7 @@ const projects = [
   ['VisualBasic', 'vb', '{77B44869-88CC-4EAB-A862-A56BF7475A38}', ['Consumer.vb']],
 ];
 
-function create(folder) {
+function create(folder, failVB) {
   mkdirSync(folder, { recursive: true });
   assert.equal(readdirSync(folder).length, 0, 'Choose an empty test directory');
   function write(file, content) {
@@ -77,7 +77,13 @@ End Class
     ${files.map(path => `<Compile Include="${path}" />`).join('\n    ')}
     ${name === 'Probe' ? '' : `<ProjectReference Include="Probe.csproj"><Project>${projects[0][2]}</Project><Name>Probe</Name></ProjectReference>`}
   </ItemGroup>
-  <Import Project="$(MSBuildToolsPath)\\Microsoft.${vb ? 'VisualBasic' : 'CSharp'}.targets" />
+  <Import Project="$(MSBuildToolsPath)\\Microsoft.${vb ? 'VisualBasic' : 'CSharp'}.targets" />${name === 'Consumer' && failVB ? `
+  <Target Name="DshProbeWarning" BeforeTargets="CoreCompile" Condition="'$(DesignTimeBuild)' != 'true'">
+    <Warning Code="DSH6001" Text="Only the Consumer build should report this warning." />
+  </Target>` : ''}${vb && failVB ? `
+  <Target Name="DshProbeUnrelatedFailure" BeforeTargets="CoreCompile" Condition="'$(DesignTimeBuild)' != 'true'">
+    <Error Code="DSH5001" Text="Intentional failure in an unrelated project." />
+  </Target>` : ''}
 </Project>
 `);
   }
@@ -101,9 +107,10 @@ async function check(lockPath, navigate) {
     // The MCP tool name and the argument for find_symbols are both called "name".
     const params = id % 2 ? { arguments: args, name } : { name, arguments: args };
     const body = { jsonrpc: '2.0', id: ++id, method: 'tools/call', params };
-    const response = await fetch(`http://127.0.0.1:${lock.port}/mcp`, {
+    const response = await fetch(`http://127.0.0.1:${lock.port}/mcp/v2`, {
       method: 'POST', redirect: 'error', signal: AbortSignal.timeout(40000),
-      headers: { 'Content-Type': 'application/json', 'x-dsh-vs-authorization': lock.authToken },
+      headers: { 'Content-Type': 'application/json', 'x-dsh-vs-authorization': lock.authToken,
+        'x-dsh-vs-cwd': encodeURIComponent(lock.workspaceFolders[0]) },
       body: JSON.stringify(body)
     });
     assert.equal(response.status, 200);
@@ -179,6 +186,6 @@ async function check(lockPath, navigate) {
 }
 
 const [, , mode, path] = process.argv;
-if (mode === '--create' && path) create(resolve(path));
+if (mode === '--create' && path) create(resolve(path), process.argv[4] === '--fail-vb');
 else if (mode === '--check' && path) await check(resolve(path), process.argv[4] === '--navigate');
 else throw new Error('Use --create <empty directory> or --check <bridge lock path> [--navigate]');

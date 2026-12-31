@@ -63,58 +63,70 @@ namespace DeepSeekHarness.VS
 
         public string Name => _test ? "run_tests" : "build_solution";
         public string Description => (_test
-            ? "Run tests in the saved solution. Use dotnet (default) for TRX failures and stacks, " +
-              "or test_explorer to run all tests with the IDE's adapters and report counts. "
-            : "Build the saved solution in the active VS configuration for a fresh outcome and diagnostics. ") +
+            ? "Run tests in the saved solution. With dotnet (default), optionally choose a loaded project " +
+              "and/or one plain fullyQualifiedName, or use failedJobId alone to rerun failed methods in their " +
+              "original scope. All matching rows and frameworks may run. Omit selectors for all tests. " +
+              "Use test_explorer only for Run All and IDE counts. "
+            : "Build the saved solution in the active VS configuration. Specify project to build one loaded " +
+              "project and its VS dependencies. Omit project for the entire solution. ") +
             "Runs project code. Requires separate VS confirmation each time. Returns a jobId immediately. " +
             "Poll get_job for the result. timeoutSeconds includes approval time.";
         public string InputSchemaJson =>
             "{\"type\":\"object\",\"properties\":{" + (_test
-                ? "\"runner\":{\"type\":\"string\",\"enum\":[\"dotnet\",\"test_explorer\"],\"default\":\"dotnet\"},"
-                : "") + "\"timeoutSeconds\":{\"type\":\"integer\",\"minimum\":1," +
+                ? "\"runner\":{\"type\":\"string\",\"enum\":[\"dotnet\",\"test_explorer\"],\"default\":\"dotnet\"}," +
+                  "\"project\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":512," +
+                  "\"description\":\"Loaded .NET project name or uniqueName from get_solution_info.\"}," +
+                  "\"fullyQualifiedName\":{\"type\":\"string\",\"minLength\":3,\"maxLength\":512," +
+                  "\"description\":\"Exact dotted Class.Method from list_tests. No arguments or filter syntax.\"}," +
+                  "\"failedJobId\":{\"type\":\"string\",\"pattern\":\"^[0-9a-f]{32}$\"," +
+                  "\"description\":\"Previous dotnet job with 1 to 20 identified failures. Omit project and fullyQualifiedName.\"},"
+                : "\"project\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":512," +
+                  "\"description\":\"Exact loaded project name or uniqueName from get_solution_info.\"},") +
+            "\"timeoutSeconds\":{\"type\":\"integer\",\"minimum\":1," +
             "\"maximum\":3600,\"default\":600}},\"additionalProperties\":false}";
 
         public string Invoke(IReadOnlyDictionary<string, string> arguments)
         {
             int timeout = 600;
-            foreach (var key in arguments.Keys)
-                if (key != "timeoutSeconds" && (!_test || key != "runner"))
-                    throw new ArgumentException("Unexpected " + Name + " argument: " + key);
+            var project = _test ? null : ProjectBuild.Parse(arguments);
             if (arguments.TryGetValue("timeoutSeconds", out var value) &&
                 !int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out timeout))
                 throw new ArgumentException("timeoutSeconds must be an integer.");
-            if (arguments.TryGetValue("runner", out var runner) && runner != "dotnet" && runner != "test_explorer")
-                throw new ArgumentException("runner must be dotnet or test_explorer.");
-            bool explorer = runner == "test_explorer";
+            var selection = _test ? TestSelection.Parse(arguments, _jobs) : null;
+            bool explorer = _test && selection == null;
 
             string solution = null, configuration = null;
+            ProjectBuild approved = null;
             return _jobs.Start(Name, timeout, async token =>
             {
                 await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync(token);
-                solution = Validate(out configuration);
-                return await ActionApproval.ShowAsync(_test, explorer, solution, configuration, timeout, token);
+                solution = Validate(selection, project, token, out configuration, out var target);
+                approved = target?.Scope;
+                return await ActionApproval.ShowAsync(_test, explorer, solution, configuration, timeout, token, selection, approved);
             }, async (progress, token) =>
             {
                 // The user can edit or change solutions while the modeless window is up.
                 await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync(token);
-                var current = Validate(out var now);
+                var current = Validate(selection, project, token, out var now, out var target);
                 if (!string.Equals(current, solution, StringComparison.OrdinalIgnoreCase) || now != configuration)
                     throw new InvalidOperationException("The solution or configuration changed. Request a new approval.");
+                approved?.Verify(target?.Scope);
                 token.ThrowIfCancellationRequested();
                 if (!_test)
-                    return await BuildRunner.RunAsync(_services, solution, configuration, progress, _log, token);
+                    return await BuildRunner.RunAsync(_services, solution, configuration, progress, _log, token, target);
                 if (explorer)
                     return await ExplorerRunner.RunAsync(_services, solution, progress, _log, token);
                 await TaskScheduler.Default;
                 token.ThrowIfCancellationRequested();
-                return await TestRunner.RunAsync(solution, progress, token).ConfigureAwait(false);
+                return await TestRunner.RunAsync(solution, progress, token, selection).ConfigureAwait(false);
             });
         }
 
-        private string Validate(out string configuration)
+        private string Validate(TestSelection selection, string project, CancellationToken token,
+            out string configuration, out BuildTarget target)
         {
             ThreadHelper.ThrowIfNotOnUIThread();
-            var path = SolutionInfoTool.RequireSolution(_services, out _);
+            var path = SolutionInfoTool.RequireSolution(_services, out var loaded);
             if (!_matcher.WorkspaceFolders.Contains(Path.GetDirectoryName(path)?.TrimEnd('\\'), StringComparer.OrdinalIgnoreCase))
                 throw new InvalidOperationException("The solution has moved outside this bridge's workspace. Reopen VS.");
             if (!File.Exists(path) || (_test && !path.EndsWith(".sln", StringComparison.OrdinalIgnoreCase)
@@ -131,6 +143,21 @@ namespace DeepSeekHarness.VS
                 ?? throw new InvalidOperationException("Visual Studio build manager unavailable.");
             ErrorHandler.ThrowOnFailure(manager.QueryBuildManagerBusy(out var busy));
             if (busy != 0) throw new InvalidOperationException("Visual Studio is already building.");
+            ProjectScope Resolve(string name)
+            {
+                ThreadHelper.ThrowIfNotOnUIThread();
+                var warnings = new HashSet<string>();
+                var matches = ProjectScope.Loaded(loaded, warnings).Where(p => p.Matches(name)).Take(2).ToArray();
+                if (matches.Length != 1)
+                    throw new ArgumentException(matches.Length == 0
+                        ? "No matching loaded project. Check get_solution_info."
+                        : "Ambiguous project name. Use the project's uniqueName.");
+                if (warnings.Count > 0 && !string.Equals(matches[0].UniqueName, name, StringComparison.OrdinalIgnoreCase))
+                    throw new ArgumentException("Some projects could not be inspected. Specify the project's uniqueName.");
+                return matches[0];
+            }
+            selection?.Bind(path, name => Resolve(name).Project.FullName);
+            target = project == null ? null : BuildTarget.Resolve(loaded, manager, Resolve(project), token);
             return path;
         }
 

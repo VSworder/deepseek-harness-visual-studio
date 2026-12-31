@@ -12,7 +12,7 @@
 // Run: node tests/plugin-rebuild.test.mjs
 
 import { createServer } from 'node:http';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -97,7 +97,7 @@ async function review(listener, toolName, args, verdict = { accept: true }, down
   try {
     decision = await listener(
       { name: toolName, arguments: args, callId: 'call-1', signal: undefined, agent },
-      async () => downstream
+      async () => typeof downstream === 'function' ? downstream() : downstream
     );
   } finally {
     await new Promise((resolve) => server.close(resolve));
@@ -123,9 +123,16 @@ const listener = await loadListener(warnings);
   const path = fileWith('old\n');
   const r = await review(listener, 'write', { file_path: path, content: 'brand new\n' });
   check('write: accepted', r.decision.kind, 'allow');
-  check('write: continues DSH approval after review', r.reviewMode, 'continue-v1');
+  check('write: continues DSH approval after review', r.reviewMode, 'continue-v2');
   check('write: proposed bytes', r.payload.newContents, 'brand new\n');
   check('write: current bytes', r.payload.currentContents, 'old\n');
+  const args = { file_path: path, content: 'reviewed' };
+  const changed = await review(listener, 'write', args, res => {
+    args.content = 'replacement while waiting';
+    res.end(JSON.stringify({ accept: true }));
+  });
+  check('write: review captured original bytes', changed.payload.newContents, 'reviewed');
+  check('write: approval cannot follow a changed request', changed.decision.kind, 'deny');
 }
 
 // --- edit, LF --------------------------------------------------------------------
@@ -142,15 +149,19 @@ const listener = await loadListener(warnings);
   check('edit crlf: proposed keeps CRLF', r.payload.newContents, 'bbb\r\nccc\r\n');
 }
 
-// --- an edit that cannot match must not become a review ---------------------------
+// DSH matches again after its own approval. A failed preview cannot pass
+// through even if a concurrent writer would make the native edit succeed.
 {
   const path = fileWith('aaa\n');
-  const r = await review(listener, 'edit', { file_path: path, old_string: 'zzz', new_string: 'yyy' });
+  const r = await review(listener, 'edit', { file_path: path, old_string: 'zzz', new_string: 'yyy' },
+    { accept: true }, () => {
+      writeFileSync(path, 'zzz\n');
+      return { kind: 'allow' };
+    });
   check('edit no match: bridge not asked', r.payload, null);
-  // The harness refuses this edit itself - an unmatched old_string throws inside the tool
-  // - so there is no change to review and this plugin stays out of the way. Prompting here
-  // would ask the user about something that cannot happen.
-  check('edit no match: passes through', r.decision.kind, 'allow');
+  check('edit no match: denied before downstream', r.decision.kind, 'deny');
+  check('edit no match: advise retry', /read.*retry/i.test(r.decision.reason), true);
+  check('edit no match: approval callback never ran', readFileSync(path, 'utf8'), 'aaa\n');
 }
 
 // --- an ambiguous edit, which the harness refuses without replace_all -------------
@@ -158,6 +169,18 @@ const listener = await loadListener(warnings);
   const path = fileWith('dup\ndup\n');
   const r = await review(listener, 'edit', { file_path: path, old_string: 'dup', new_string: 'x' });
   check('edit ambiguous: bridge not asked', r.payload, null);
+  check('edit ambiguous: refused', r.decision.kind, 'deny');
+  const all = await review(listener, 'edit', { file_path: path, old_string: 'dup', new_string: 'x', replace_all: true });
+  check('edit explicit replace_all: still reviewed', all.payload.newContents, 'x\nx\n');
+  for (const args of [
+    { command: 'str_replace', old_str: 'missing', new_str: 'x' },
+    { command: 'str_replace', old_str: 'dup', new_str: 'x' },
+    { command: 'insert', insert_line: 9, new_str: 'x' }
+  ]) {
+    const result = await review(listener, 'str_replace_editor', { ...args, path });
+    check('editor invalid proposal: refused ' + JSON.stringify(args), result.decision.kind, 'deny');
+    check('editor invalid proposal: no diff', result.count, 0);
+  }
 }
 
 // --- str_replace_editor: create ---------------------------------------------------
@@ -350,6 +373,8 @@ const listener = await loadListener(warnings);
       check(`shell keeps downstream ${kind}`, await invoke('pwsh', write, policy), policy);
     }
     for (const name of ['read', 'get_patch', 'read_file', 'mcp__vs__get_environment',
+      'mcp__vs__get_project_dependencies', 'mcp__vs__get_cpp_includes',
+      'mcp__vs__preview_compile', 'mcp__vs__get_source_origin', 'mcp__vs__get_nuget_dependencies', 'mcp__vs__find_related_tests',
       'mcp__vs__find_symbols', 'mcp__vs__find_references', 'mcp__vs__get_errors', 'mcp__vs__get_document_symbols',
       'mcp__vs__get_output_window', 'mcp__vs__get_job', 'mcp__vs__cancel_job', 'mcp__vs__build_solution',
       'mcp__vs__run_tests', 'run_tests', 'todo_write', 'mcp__other__delete_issue']) {
@@ -361,7 +386,8 @@ const listener = await loadListener(warnings);
       const deny = { kind: 'deny', reason: 'existing policy' };
       check(name + ' keeps deny', await invoke(name, {}, deny), deny);
     }
-    for (const name of ['apply_patch', 'multiEdit', 'mcp__other__write_file', 'update_file']) {
+    check('unsupported patch never passes as an unknown tool', (await invoke('apply_patch', patch)).kind, 'deny');
+    for (const name of ['multiEdit', 'mcp__other__write_file', 'update_file']) {
       const before = warnings.length;
       check(`${name} asks on first use`, (await invoke(name, patch)).kind, 'ask');
       check(`${name} delegates on repeat`, await invoke(name, patch), downstream);
@@ -391,6 +417,10 @@ const listener = await loadListener(warnings);
   // harness's own allow. What matters is that this plugin contributed nothing: it did not
   // deny, and it did not ask.
   check('no bridge: stays out of the way', decision.kind, 'allow');
+  const missing = await listener(
+    { name: 'edit', arguments: { file_path: path, old_string: 'zzz', new_string: 'bbb' } },
+    async () => ({ kind: 'allow' }));
+  check('no bridge: no match still handled by DSH', missing.kind, 'allow');
 }
 
 
@@ -412,12 +442,20 @@ const listener = await loadListener(warnings);
    */
   async function reviewViaLock(lockContents, toolName, args) {
     const received = [];
+    const targets = [];
     const server = createServer((req, res) => {
       let raw = '';
       req.setEncoding('utf8');
       req.on('data', (chunk) => { raw += chunk; });
       req.on('end', () => {
+        const target = req.headers['x-dsh-vs-authorization'];
+        targets.push(target);
         received.push(raw);
+        if (target === 'unavailable') {
+          res.writeHead(503);
+          res.end();
+          return;
+        }
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ accept: true }));
       });
@@ -441,7 +479,7 @@ const listener = await loadListener(warnings);
       delete process.env.DSH_VS_BRIDGE_PORT;
       delete process.env.DSH_VS_BRIDGE_TOKEN;
     }
-    return { decision, payload: received.length > 0 ? JSON.parse(received[0]) : null };
+    return { decision, targets, payload: received.length > 0 ? JSON.parse(received[0]) : null };
   }
 
   // The extension writes these without a byte-order mark, but anything else writing UTF-8
@@ -450,19 +488,64 @@ const listener = await loadListener(warnings);
   {
     const path = fileWith('aaa\n');
     const r = await reviewViaLock(
-      (port) => `\uFEFF${JSON.stringify({ port, authToken: 'tok', workspaceFolders: [workDir] })}`,
+      (port) => `\uFEFF${JSON.stringify({ port, authToken: 'tok', workspaceFolders: [process.cwd()] })}`,
       'edit',
       { file_path: path, old_string: 'aaa', new_string: 'bbb' }
     );
     check('lock with a BOM: request reaches the bridge', r.payload !== null, true);
     check('lock with a BOM: verdict applied', r.decision.kind, 'allow');
     check('lock with a BOM: proposed bytes', r.payload.newContents, 'bbb\n');
+    const miss = await reviewViaLock(
+      port => JSON.stringify({ port, authToken: 'tok', workspaceFolders: [process.cwd()] }),
+      'edit', { file_path: path, old_string: 'zzz', new_string: 'bbb' }
+    );
+    check('unique discovered bridge: invalid edit refused', miss.decision.kind, 'deny');
   }
 
   for (const [name, args] of [['pwsh', { command: 'Set-Content Foo.cs x' }], ['apply_patch', {}]]) {
-    const r = await reviewViaLock(port => JSON.stringify({ port, authToken: 'tok' }), name, args);
-    check(`standalone with live lock: ${name} passes through`, r.decision.kind, 'allow');
+    const r = await reviewViaLock(port => JSON.stringify({ port, authToken: 'tok', workspaceFolders: [process.cwd()] }), name, args);
+    check(`standalone with live lock: ${name} policy`, r.decision.kind, name === 'apply_patch' ? 'ask' : 'allow');
     check(`standalone with live lock: no ${name} diff request`, r.payload, null);
+  }
+
+  for (const [name, args] of [['write', { file_path: fileWith('private'), content: 'replacement' }],
+    ['apply_patch', { input: 'unrelated patch' }]]) {
+    const r = await reviewViaLock(port => JSON.stringify({
+      port, authToken: 'tok', workspaceFolders: [process.cwd() + '-sibling']
+    }), name, args);
+    check('no review in unrelated workspace: ' + name, r.payload, null);
+    check('no added prompt in unrelated workspace: ' + name, r.decision.kind, 'allow');
+    for (const [label, dir, tie] of [
+      ['parent-only', join(process.cwd(), 'nested'), false],
+      ['exact tie', process.cwd(), true],
+      ['enclosing tie', dirname(process.cwd()), true]
+    ]) {
+      const peer = join(lockDir, 'ambiguous.lock');
+      try {
+        const denied = await reviewViaLock(port => {
+          const lock = authToken => JSON.stringify({ port, authToken, workspaceFolders: [dir] });
+          if (tie) writeFileSync(peer, lock('peer'));
+          return lock('primary');
+        }, name, args);
+        check(label + ': no review payload for ' + name, denied.payload, null);
+        check(label + ': explicitly refused ' + name, denied.decision.kind, 'deny');
+        check(label + ': VS launch guidance for ' + name, /intended VS/.test(denied.decision.reason), true);
+      } finally {
+        if (tie) unlinkSync(peer);
+      }
+    }
+  }
+
+  const secondary = join(lockDir, 'lower-ranked.lock');
+  try {
+    const r = await reviewViaLock(port => {
+      writeFileSync(secondary, JSON.stringify({ port, authToken: 'secondary', workspaceFolders: [dirname(process.cwd())] }));
+      return JSON.stringify({ port, authToken: 'unavailable', workspaceFolders: [process.cwd()] });
+    }, 'write', { file_path: fileWith('private'), content: 'replacement' });
+    check('disconnected exact match never forwards contents to enclosing VS', r.targets.join(','), 'unavailable');
+    check('discovered bridge failure requests DSH approval', r.decision.kind, 'ask');
+  } finally {
+    unlinkSync(secondary);
   }
 
   // A lock file that is not JSON at all: nothing to route to, so no opinion - the harness
@@ -474,6 +557,76 @@ const listener = await loadListener(warnings);
     check('unreadable lock: bridge not asked', r.payload, null);
     check('unreadable lock: passes through', r.decision.kind, 'allow');
   }
+}
+// Discovery is per DSH host, but tool calls are per agent. A non-matching
+// session must never receive data from a previously mounted client.
+{
+  const { apply } = await import(pluginUrl);
+  const { unlinkSync } = await import('node:fs');
+  const locks = join(workDir, 'DeepSeekHarness', 'vs-bridge');
+  const match = join(locks, 'selection.lock');
+  const peer = join(locks, 'peer.lock');
+  const writeLock = (path, port, dir) => writeFileSync(path, JSON.stringify({
+    port, authToken: 'fixture', workspaceFolders: [dir]
+  }));
+  async function mount() {
+    const cleanups = [];
+    const events = {};
+    let config;
+    let cwd = process.cwd();
+    const ctx = {
+      effect(fn) { for (const cleanup of fn()) if (typeof cleanup === 'function') cleanups.push(cleanup); },
+      on(name, listener) { events[name] = listener; },
+      logger: { warn() {} },
+      get(name) {
+        if (name === 'loader') return { import: async () => ({}) };
+        if (name === 'workingDirectory') return { ensure: async () => cwd };
+      },
+      plugin(client, value) { config = value; }
+    };
+    apply(ctx);
+    await new Promise(resolve => setImmediate(resolve));
+    return { config, events, change() { cwd = workDir; }, dispose() { for (const fn of cleanups) fn(); } };
+  }
+  writeLock(match, 10001, process.cwd() + '-other');
+  let result = await mount();
+  check('MCP skips unrelated lock', result.config, undefined);
+  result.dispose();
+  writeLock(match, 10001, process.cwd());
+  writeLock(peer, 10002, process.cwd());
+  result = await mount();
+  check('MCP skips ambiguous lock', result.config, undefined);
+  result.dispose();
+  unlinkSync(peer);
+  result = await mount();
+  check('MCP binds matching launch directory', result.config.headers['x-dsh-vs-cwd'], encodeURIComponent(process.cwd()));
+  check('MCP requires workspace-aware route', result.config.url, 'http://127.0.0.1:10001/mcp/v2');
+  const exec = {name:'mcp__vs__get_document_text', arguments:{}, agent:{}};
+  const before = result.events['tools/pre-execute'];
+  const dispatch = result.events['tools/execute'];
+  check('MCP matched session allowed', (await before(exec, () => ({kind:'allow'}))).kind, 'allow');
+  result.change();
+  let ran = false;
+  try { await dispatch(exec, () => { ran = true; }); }
+  catch (e) { check('MCP checks again after approval', e.message.includes('different workspace'), true); }
+  check('MCP stale session never dispatched', ran, false);
+  check('MCP refuses new session cwd', (await before(exec, () => ({kind:'allow'}))).kind, 'deny');
+  result.dispose();
+  writeLock(match, 10001, dirname(process.cwd()));
+  result = await mount();
+  const selected = result.events['tools/pre-execute'];
+  const write = {name:'write', arguments:{file_path:'private.txt',content:'private'}, agent:{}};
+  const downstream = () => ({kind:'allow'});
+  check('unique enclosing VS selected', (await selected(exec, downstream)).kind, 'allow');
+  writeLock(peer, 10002, process.cwd());
+  check('more specific VS requires MCP reconnect', (await selected(exec, downstream)).kind, 'deny');
+  check('review cannot move independently to a closer VS', (await selected(write, downstream)).kind, 'deny');
+  unlinkSync(peer);
+  writeFileSync(match, JSON.stringify({port:10001, authToken:'rotated', workspaceFolders:[dirname(process.cwd())]}));
+  check('same port and new credential require reconnect', (await selected(write, downstream)).kind, 'deny');
+  unlinkSync(match);
+  check('closed bound workspace cannot silently skip review', (await selected(write, downstream)).kind, 'deny');
+  result.dispose();
 }
 console.log('');
 if (failures === 0) {

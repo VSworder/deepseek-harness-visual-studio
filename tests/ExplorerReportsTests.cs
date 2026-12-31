@@ -3,6 +3,8 @@
 // Synthetic notifications only. No tests are launched in Visual Studio.
 using System;
 using System.Reflection;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using DeepSeekHarness.VS;
 using State = Microsoft.VisualStudio.TestWindow.Extensibility.TestOperationStates;
@@ -140,12 +142,94 @@ internal static class ExplorerReportsTests
         Check(observer.Report.Succeeded, "ignore later unrelated events");
     }
 
+    private sealed class Query
+    {
+        internal static Query AllTests { get; } = new Query();
+    }
+
+    private sealed class CachedService
+    {
+        public bool IsServiceAvailable { get; set; } = true;
+        public int Queries, DetailQueries;
+        public object[] Details = {
+            new { Outcome = "Passed", DisplayName = "Two(0)" },
+            new { Outcome = "Failed", DisplayName = "Two(1)", ErrorMessage = "mismatch", ErrorStackTrace = "At Foo" },
+            new { Outcome = "Failed", DisplayName = "Different row", ErrorMessage = "other" }
+        };
+        public Task<object[]> GetTestsAsync(Query query, CancellationToken token)
+        {
+            Check(query == Query.AllTests, "read all cached tests");
+            Queries++;
+            return Task.FromResult(new object[] {
+                new { IsTest = false },
+                new { IsTest = true, DisplayName = "One", FullyQualifiedName = "Suite.One", Outcome = "Passed" },
+                new { IsTest = true, DisplayName = "Two", FullyQualifiedName = "Suite.Two", Outcome = "Failed" }
+            });
+        }
+        public Task<object[]> GetTestResultDetailsAsync(object node, int? viewId, CancellationToken token)
+        {
+            DetailQueries++;
+            Check(viewId == null, "no active view required");
+            return Task.FromResult(Details);
+        }
+        public void RunTestsAsync() => throw new Exception("Must not run tests.");
+        public void DiscoverTestsAsync() => throw new Exception("Must not discover tests.");
+    }
+
+    private static void Catalog()
+    {
+        var service = new CachedService();
+        ExplorerCatalog QueryCases(bool failures, string filter = null, bool details = true)
+        {
+            var results = new ExplorerCatalog();
+            results.ReadAsync(service, service.GetType(), details ? service.GetType() : null, failures, filter,
+                CancellationToken.None).GetAwaiter().GetResult();
+            return results;
+        }
+        Check(QueryCases(false).Rows.Count == 2 && service.DetailQueries == 0, "only test leaves, no detail requests");
+        Check(QueryCases(false, "suite.O").Rows.Count == 1, "case-insensitive fully qualified name filter");
+        Check(QueryCases(true, "One").Rows.Count == 0 && service.DetailQueries == 1,
+            "only failed nodes expanded, even when the parent name differs");
+        var failures = QueryCases(true);
+        string json = new JavaScriptSerializer().Serialize(failures.Rows);
+        Check(failures.Rows.Count == 2 && service.DetailQueries == 2 && json.Contains("mismatch") && json.Contains("At Foo"),
+            "Test Explorer failed case, message and stack");
+        var row = QueryCases(true, "tWo(1)");
+        Check(row.Rows.Count == 1 && (string)ExplorerReports.Read(row.Rows[0], "name") == "Two(1)" &&
+            (string)ExplorerReports.Read(row.Rows[0], "message") == "mismatch" && row.Warnings.Count == 1,
+            "match a single data row by its own display name");
+        Check(QueryCases(true, "Two").Rows.Count == 2 && QueryCases(true, "Suite.Two").Rows.Count == 2,
+            "parent name and fully qualified name include all failing rows");
+        var miss = QueryCases(true, "Two(0)");
+        Check(miss.Rows.Count == 0 && miss.Warnings.Count == 1 && !miss.Truncated,
+            "a filtered-out failed row does not imply missing details or a parent fallback");
+        var unavailable = QueryCases(true, details: false);
+        Check(unavailable.Rows.Count == 1 && unavailable.Warnings.Count > 1, "missing details explicitly reported");
+        var unknown = QueryCases(true, "Two(1)", details: false);
+        Check(unknown.Rows.Count == 0 && unknown.Warnings.Count > 1, "missing details do not invent a data row match");
+        service.Details = Array.Empty<object>();
+        var empty = QueryCases(true, "Two");
+        Check(empty.Rows.Count == 1 && empty.Warnings.Count > 1 &&
+            (string)ExplorerReports.Read(empty.Rows[0], "name") == "Two", "empty cache returns only matching parent");
+        service.Details = new object[21];
+        for (int i = 0; i < service.Details.Length; i++)
+            service.Details[i] = new { Outcome = "Failed", DisplayName = "Two(" + i + ")" };
+        var last = QueryCases(true, "Two(20)");
+        Check(last.Rows.Count == 1 && !last.Truncated, "apply row limit only after filtering");
+        var limited = QueryCases(true, "Two(");
+        Check(limited.Rows.Count == 20 && limited.Truncated, "bound matching failure details");
+        int queries = service.Queries;
+        service.IsServiceAvailable = false;
+        try { QueryCases(false); throw new Exception("inactive Test Explorer accepted"); }
+        catch (InvalidOperationException) { Check(service.Queries == queries, "inactive store never queried"); }
+    }
+
     private static int Main(string[] args)
     {
         AppDomain.CurrentDomain.AssemblyResolve += (sender, e) =>
             new AssemblyName(e.Name).Name == "Microsoft.VisualStudio.TestWindow.Interfaces"
                 ? Assembly.LoadFrom(args[0]) : null;
-        try { Results(); Notifications(); }
+        try { Results(); Notifications(); Catalog(); }
         catch (Exception ex) { Console.Error.WriteLine(ex.Message); return 1; }
         Console.WriteLine("Explorer reports: " + _checks + " checks passed.");
         return 0;

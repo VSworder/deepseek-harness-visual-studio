@@ -19,13 +19,26 @@ namespace DeepSeekHarness.VS
     {
         internal const int OutputLimit = 16000;
 
+        internal static StringBuilder Command(string dotnet, TestReports report, string directory)
+        {
+            var selection = report.selection;
+            string path = selection.Target(report.solution);
+            var command = new StringBuilder($"\"{dotnet}\" test \"{path}\" --no-restore -nr:false " +
+                $"-m:1 -p:UseSharedCompilation=false --logger trx --results-directory \"{directory}\"");
+            if (selection.methods.Length > 0)
+            {
+                var clauses = selection.Names.Select(name => "FullyQualifiedName=" + name);
+                command.Append(" --filter \"").Append(string.Join("|", clauses)).Append('"');
+            }
+            return command;
+        }
+
         public static async Task RunAsync(TestReports report, string directory, CancellationToken token)
         {
             var dotnet = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "dotnet", "dotnet.exe");
             if (!Path.IsPathRooted(dotnet) || !File.Exists(dotnet))
                 throw new FileNotFoundException("The system dotnet.exe is missing.", dotnet);
-            var command = new StringBuilder($"\"{dotnet}\" test \"{report.solution}\" --no-restore -nr:false " +
-                $"-m:1 -p:UseSharedCompilation=false --logger trx --results-directory \"{directory}\"");
+            var command = Command(dotnet, report, directory);
             using var job = CreateJobObject(IntPtr.Zero, null);
             if (job.IsInvalid) throw new Win32Exception();
             var limits = new ExtendedLimits { Flags = 0x2000 }; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE

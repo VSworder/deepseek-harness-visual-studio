@@ -92,14 +92,26 @@ internal static class JobQueueTests
         Throws<ArgumentException>(() => queue.Start("x", 0, Yes, Success));
         Throws<ArgumentException>(() => queue.Start("x", 3601, Yes, Success));
         Throws<ArgumentException>(() => queue.Inspect("unknown", true));
+        Throws<ArgumentException>(() => queue.CompletedTestResult("unknown"));
+        var run = Id(queue.Start("run_tests", 5, Yes, (p, t) => Task.FromResult(new JobResult(false, "failure report"))));
+        Wait(queue, run, "failed");
+        Check((string)queue.CompletedTestResult(run) == "failure report", "failed job has a readable report");
+        var build = Id(queue.Start("build_solution", 5, Yes, (p, t) => Task.FromResult(new JobResult(true, "build report"))));
+        Wait(queue, build, "succeeded");
+        Throws<ArgumentException>(() => queue.CompletedTestResult(build));
+        var denied = Id(queue.Start("run_tests", 5, t => Task.FromResult(false), Success));
+        Wait(queue, denied, "rejected");
+        Throws<InvalidOperationException>(() => queue.CompletedTestResult(denied));
 
         var reject = Id(queue.Start("test", 5, t => Task.FromResult(false), Success));
         Wait(queue, reject, "rejected");
-        var pending = Id(queue.Start("test", 5, async t => { await Task.Delay(-1, t); return true; }, Success));
+        var pending = Id(queue.Start("run_tests", 5, async t => { await Task.Delay(-1, t); return true; }, Success));
         Wait(queue, pending, "awaiting_approval");
+        Throws<InvalidOperationException>(() => queue.CompletedTestResult(pending));
         Throws<InvalidOperationException>(() => queue.Start("test", 5, Yes, Success));
         queue.Inspect(pending, true);
         Wait(queue, pending, "cancelled");
+        Throws<InvalidOperationException>(() => queue.CompletedTestResult(pending));
         var expired = Id(queue.Start("test", 1, async t => { await Task.Delay(-1, t); return true; }, Success));
         Wait(queue, expired, "timed_out");
         Check(runs == 0, "Unapproved tasks never run");
@@ -116,7 +128,7 @@ internal static class JobQueueTests
         Check((string)Wait(queue, slow, "running")["progress"] == "one", "progress");
         queue.Inspect(slow, true);
         Wait(queue, slow, "cancelled");
-        var late = Id(queue.Start("test", 1, Yes, async (report, t) =>
+        var late = Id(queue.Start("run_tests", 1, Yes, async (report, t) =>
         {
             try { await Task.Delay(-1, t); }
             catch (OperationCanceledException) { }
@@ -124,6 +136,7 @@ internal static class JobQueueTests
         }));
         var result = Wait(queue, late, "timed_out");
         Check((bool)((Dictionary<string, object>)result["result"])["cleaned"], "Stop wins over late success");
+        Throws<InvalidOperationException>(() => queue.CompletedTestResult(late));
         var failure = Id(queue.Start("test", 5, Yes, (report, t) => throw new Exception("diagnostic")));
         Check((string)Wait(queue, failure, "failed")["error"] == "diagnostic", "Failure recorded");
         var userStop = Id(queue.Start("test", 5, Yes, (report, t) =>
@@ -135,6 +148,7 @@ internal static class JobQueueTests
         for (int i = 0; i < 16; i++)
             Wait(queue, Id(queue.Start("test", 5, Yes, Success)), "succeeded");
         Throws<ArgumentException>(() => queue.Inspect(first, false));
+        Throws<ArgumentException>(() => queue.CompletedTestResult(run));
 
         if (Array.IndexOf(args, "--minute") >= 0)
         {

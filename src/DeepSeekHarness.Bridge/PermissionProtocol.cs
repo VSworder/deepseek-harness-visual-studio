@@ -1,11 +1,11 @@
 using System;
 using System.Collections.Generic;
+using System.Threading;
 
 namespace DeepSeekHarness.Bridge
 {
     /// <summary>
-    /// Body of <c>POST /permission</c>: the complete proposed content of one file the
-    /// model wants to change.
+    /// Body of <c>POST /permission</c> for one file or a batch of changes.
     /// </summary>
     /// <remarks>
     /// The gate plugin reconstructs <see cref="NewContents"/> from the tool call (full file
@@ -14,6 +14,11 @@ namespace DeepSeekHarness.Bridge
     /// </remarks>
     public sealed class PermissionRequest
     {
+        public string Operation { get; set; }
+        public IReadOnlyList<PermissionRequest> Changes { get; set; }
+        public CancellationToken Cancellation { get; internal set; }
+        public bool IsRecheck { get; internal set; }
+
         /// <summary>Absolute path of the file the model wants to change.</summary>
         public string FilePath { get; set; }
 

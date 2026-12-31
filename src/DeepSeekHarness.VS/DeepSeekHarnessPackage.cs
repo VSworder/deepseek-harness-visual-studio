@@ -45,11 +45,15 @@ namespace DeepSeekHarness.VS
         private static readonly string LogPath =
             Path.Combine(BridgeInstaller.RootDirectory, "vs-extension.log");
 
-        private BridgeServer _server;
+        private volatile BridgeServer _server;
+        private CancellationTokenSource _solutionLifetime;
         private BridgeLock _lock;
         private IWorkspaceMatcher _matcher;
         private InstallResult _install;
-        private readonly JobQueue _jobs = new JobQueue(Log);
+        private JobQueue _jobs;
+        private IVsSolution _solution;
+        private uint _solutionEvents;
+        private string _boundSolution;
 
         protected override async Task InitializeAsync(CancellationToken cancellationToken,
                                                      IProgress<ServiceProgressData> progress)
@@ -68,6 +72,10 @@ namespace DeepSeekHarness.VS
 
             try
             {
+                _solution = GetService(typeof(SVsSolution)) as IVsSolution
+                    ?? throw new InvalidOperationException("The Visual Studio solution service is unavailable.");
+                Microsoft.VisualStudio.ErrorHandler.ThrowOnFailure(
+                    _solution.AdviseSolutionEvents(new SolutionEvents(this), out _solutionEvents));
                 StartBridge();
             }
             catch (Exception ex)
@@ -79,17 +87,36 @@ namespace DeepSeekHarness.VS
 
         private void StartBridge()
         {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            var identity = CurrentSolution(out var directory);
+            if (_server != null && string.Equals(identity, _boundSolution, StringComparison.OrdinalIgnoreCase)) return;
+            StopBridge();
+            if (identity == null)
+            {
+                Log("waiting for an open solution or workspace");
+                return;
+            }
             Log("starting");
 
             // Drop lock files left behind by a crashed Visual Studio before publishing ours.
             BridgeLock.ReapStale(BridgeInstaller.HookDirectory);
 
-            _matcher = new PathWorkspaceMatcher(GetWorkspaceFolders());
+            _matcher = new PathWorkspaceMatcher(new[] { directory });
+            _boundSolution = identity;
+            _jobs = new JobQueue(Log);
 
             _server = new BridgeServer(_matcher, Log);
             _server.PermissionHandler = OnPermissionRequestedAsync;
-            _server.ToolProvider = BuildIdeTools;
-            _server.ToolInvoker = InvokeIdeTool;
+            var matcher = _matcher;
+            var jobs = _jobs;
+            _solutionLifetime = CancellationTokenSource.CreateLinkedTokenSource(DisposalToken);
+            var lifetime = _solutionLifetime.Token;
+            var diagnostics = new DiagnosticSnapshots();
+            var previews = new ActionPreviews(lifetime);
+            var pages = new SearchPages();
+            _server.ToolProvider = () => BuildIdeTools(matcher, jobs, lifetime, diagnostics, previews, pages);
+            var owner = _server;
+            _server.ToolInvoker = (tool, arguments) => InvokeIdeTool(owner, tool, arguments);
             _server.Start();
 
             _lock = new BridgeLock
@@ -133,25 +160,41 @@ namespace DeepSeekHarness.VS
         /// The Visual Studio state exposed to the agent. Built per request so tools reflect
         /// the solution that is open now.
         /// </summary>
-        private IIdeTool[] BuildIdeTools()
+        private IIdeTool[] BuildIdeTools(IWorkspaceMatcher matcher, JobQueue jobs, CancellationToken lifetime,
+            DiagnosticSnapshots diagnostics, ActionPreviews previews, SearchPages pages)
         {
             return new IIdeTool[]
             {
-                new EnvironmentTool(this, _matcher),
+                new EnvironmentTool(this, matcher),
                 new SelectionTool(this),
                 new OpenFilesTool(this),
+                new DocumentTextTool(this, lifetime),
+                new SourceOriginTool(this, lifetime),
+                new NuGetTool(this, lifetime),
+                new RelatedTestTool(this, lifetime),
+                new CompilePreviewTool(this, lifetime),
                 new SolutionInfoTool(this),
-                new ErrorListTool(this),
-                new SearchTool(this, DisposalToken, SourceOperation.Declarations),
-                new SearchTool(this, DisposalToken, SourceOperation.References),
-                new SearchTool(this, DisposalToken, SourceOperation.Outline),
-                new NavigationTool(this, DisposalToken, position: false),
-                new NavigationTool(this, DisposalToken, position: true),
+                new ProjectDependenciesTool(this, lifetime),
+                new CppCompileContextTool(this),
+                new CppIncludeTool(this, lifetime),
+                new ErrorListTool(this, diagnostics),
+                new SemanticTool(this, lifetime, SourceOperation.SymbolInfo),
+                new SemanticTool(this, lifetime, SourceOperation.Implementations),
+                new SemanticTool(this, lifetime, SourceOperation.CallHierarchy),
+                new SemanticTool(this, lifetime, SourceOperation.CodeActions, previews),
+                new PreviewTool(this, lifetime, previews),
+                new SearchTool(this, lifetime, SourceOperation.Declarations, pages: pages),
+                new SearchTool(this, lifetime, SourceOperation.References, pages: pages),
+                new SearchTool(this, lifetime, SourceOperation.Outline),
+                new NavigationTool(this, lifetime, position: false),
+                new NavigationTool(this, lifetime, position: true),
                 new OutputWindowTool(this),
-                new StartJobTool(this, _matcher, _jobs, Log, test: false),
-                new StartJobTool(this, _matcher, _jobs, Log, test: true),
-                new JobStatusTool(_jobs),
-                new CancelJobTool(_jobs)
+                new TestQueryTool(this, jobs, failures: false),
+                new TestQueryTool(this, jobs, failures: true),
+                new StartJobTool(this, matcher, jobs, Log, test: false),
+                new StartJobTool(this, matcher, jobs, Log, test: true),
+                new JobStatusTool(jobs),
+                new CancelJobTool(jobs)
             };
         }
 
@@ -162,18 +205,39 @@ namespace DeepSeekHarness.VS
         /// Most tools read COM state on the UI thread. Search starts on the HTTP
         /// worker and requests the UI thread only to obtain a workspace snapshot.
         /// </summary>
-        private string InvokeIdeTool(IIdeTool tool, System.Collections.Generic.IReadOnlyDictionary<string, string> arguments)
+        private string InvokeIdeTool(BridgeServer owner, IIdeTool tool, System.Collections.Generic.IReadOnlyDictionary<string, string> arguments)
         {
             var count = _toolCalls.AddOrUpdate(tool.Name, 1, (_, previous) => previous + 1);
             var timer = System.Diagnostics.Stopwatch.StartNew();
             try
             {
-                if (tool is SearchTool || tool is StartJobTool || tool is JobStatusTool)
-                    return tool.Invoke(arguments);
+                if (tool is JobStatusTool)
+                {
+                    // Polling and cancellation only see this bridge's captured queue.
+                    // They must still work while the VS dispatcher is busy.
+                    if (_server != owner) throw new InvalidOperationException("The job's solution closed.");
+                    var result = tool.Invoke(arguments);
+                    if (_server != owner) throw new InvalidOperationException("The job's solution closed.");
+                    return result;
+                }
+                if (tool is SearchTool || tool is StartJobTool || tool is TestQueryTool || tool is CppIncludeTool ||
+                    tool is DocumentTextTool || tool is SourceOriginTool || tool is NuGetTool ||
+                    tool is RelatedTestTool || tool is CompilePreviewTool || tool is ProjectDependenciesTool)
+                {
+                    // These operations hop threads. Discard the result if the
+                    // user changed solutions while they were in flight.
+                    CheckCurrentBridge(owner);
+                    var result = tool.Invoke(arguments);
+                    CheckCurrentBridge(owner);
+                    return result;
+                }
                 return JoinableTaskFactory.Run(async () =>
                 {
                     await JoinableTaskFactory.SwitchToMainThreadAsync();
-                    return tool.Invoke(arguments);
+                    RequireCurrentBridge(owner);
+                    var result = tool.Invoke(arguments);
+                    RequireCurrentBridge(owner);
+                    return result;
                 });
             }
             finally
@@ -244,7 +308,19 @@ namespace DeepSeekHarness.VS
 
         private async Task<PermissionDecision> OnPermissionRequestedAsync(PermissionRequest request)
         {
-            await _reviewSlot.WaitAsync().ConfigureAwait(false);
+            if (request.IsRecheck)
+            {
+                // A user's DSH approval can take time after they close the VS diff.
+                // Check the original preimages without queueing another dialog.
+                return await JoinableTaskFactory.RunAsync(async () =>
+                {
+                    await JoinableTaskFactory.SwitchToMainThreadAsync(request.Cancellation);
+                    var conflict = await new VsDiffPresenter(this, Log).ValidateAsync(
+                        request.Changes ?? new[] { request }, request.Cancellation);
+                    return conflict == null ? PermissionDecision.Accepted() : PermissionDecision.Rejected(conflict);
+                }).Task.ConfigureAwait(false);
+            }
+            await _reviewSlot.WaitAsync(request.Cancellation).ConfigureAwait(false);
             try
             {
                 return await PresentAndWaitAsync(request).ConfigureAwait(false);
@@ -267,10 +343,10 @@ namespace DeepSeekHarness.VS
             {
                 try
                 {
-                    await JoinableTaskFactory.SwitchToMainThreadAsync();
-
+                    await JoinableTaskFactory.SwitchToMainThreadAsync(request.Cancellation);
                     var presenter = new VsDiffPresenter(this, Log);
-                    var outcome = await presenter.PresentAsync(request.FilePath, request.CurrentContents, request.NewContents);
+                    var outcome = await presenter.PresentAsync(request.Changes ?? new[] { request }, request.Cancellation);
+                    request.Cancellation.ThrowIfCancellationRequested();
 
                     switch (outcome.Verdict)
                     {
@@ -280,8 +356,7 @@ namespace DeepSeekHarness.VS
                             break;
 
                         case DiffVerdict.Reject:
-                            Log("rejected: " + request.FilePath +
-                                (string.IsNullOrWhiteSpace(outcome.Reason) ? "" : " (" + outcome.Reason + ")"));
+                            Log("rejected: " + request.FilePath);
                             completion.TrySetResult(PermissionDecision.Rejected(outcome.Reason));
                             break;
 
@@ -292,6 +367,10 @@ namespace DeepSeekHarness.VS
                             completion.TrySetResult(PermissionDecision.DeclineToGate(outcome.Error));
                             break;
                     }
+                }
+                catch (OperationCanceledException)
+                {
+                    completion.TrySetResult(PermissionDecision.Rejected("Review cancelled."));
                 }
                 catch (Exception ex)
                 {
@@ -317,6 +396,8 @@ namespace DeepSeekHarness.VS
                     ShowGateUnavailable("The bridge or its generated files are missing. Restart Visual Studio.");
                     return;
                 }
+                BridgeInstaller.VerifyLaunch(ReadEmbeddedPlugin(), ReadEmbeddedPluginManifest(),
+                    _server.Port, _server.AuthToken);
                 if (tui ? !_install.CanStartTuiSession : !_install.CanStartSession)
                 {
                     ShowGateUnavailable(tui
@@ -325,9 +406,8 @@ namespace DeepSeekHarness.VS
                     return;
                 }
 
-                string directory = null;
-                foreach (var folder in GetWorkspaceFolders()) { directory = folder; break; }
-                if (string.IsNullOrEmpty(directory) || !_matcher.Owns(directory))
+                var identity = CurrentSolution(out var directory);
+                if (identity == null || !string.Equals(identity, _boundSolution, StringComparison.OrdinalIgnoreCase))
                 {
                     ShowGateUnavailable("The active solution does not match the bridge. Reopen it in a new Visual Studio instance.");
                     return;
@@ -421,11 +501,8 @@ namespace DeepSeekHarness.VS
                 }
 
                 // The bridge is writing a lock file into this tree, so stop it first.
-                _jobs.Dispose();
-                try { _server?.Dispose(); } catch { }
-                try { _lock?.Delete(BridgeInstaller.HookDirectory); } catch { }
-                _server = null;
-                _install = null;
+                Unsubscribe();
+                StopBridge();
 
                 System.IO.Directory.Delete(root, true);
                 Log("removed " + root);
@@ -501,58 +578,90 @@ namespace DeepSeekHarness.VS
                 Log("could not show the readiness message box: " + ex.Message);
             }
         }
-        private IEnumerable<string> GetWorkspaceFolders()
+        private string CurrentSolution(out string directory)
         {
-            var folders = new List<string>();
-
-            try
-            {
-                var solution = GetService(typeof(SVsSolution)) as IVsSolution;
-                string solutionDirectory;
-                string solutionFile;
-                string userOptionsFile;
-                if (solution != null &&
-                    solution.GetSolutionInfo(out solutionDirectory, out solutionFile, out userOptionsFile) >= 0 &&
-                    !string.IsNullOrEmpty(solutionDirectory))
-                {
-                    folders.Add(solutionDirectory.TrimEnd('\\'));
-                }
-            }
-            catch (Exception ex)
-            {
-                Log("could not read solution directory: " + ex.Message);
-            }
-
-            if (folders.Count == 0)
-            {
-                // No solution. Do not fall back to Directory.GetCurrentDirectory(): for a
-                // devenv-hosted extension that is Visual Studio's own install folder (or
-                // wherever the shortcut started it), so the bridge would scope the agent's
-                // workspace to Program Files and open the session tab there. Use a directory
-                // that belongs to the user, and say which one was chosen.
-                var folder = SafeUserFolder();
-                folders.Add(folder);
-                Log("no solution or workspace folder; using " + folder + " as the workspace");
-            }
-
-            return folders;
+            ThreadHelper.ThrowIfNotOnUIThread();
+            directory = null;
+            if (_solution == null ||
+                _solution.GetSolutionInfo(out var folder, out var file, out _) < 0 ||
+                string.IsNullOrWhiteSpace(folder) || !Path.IsPathRooted(folder)) return null;
+            directory = Path.GetFullPath(folder);
+            return string.IsNullOrWhiteSpace(file) ? directory :
+                Path.GetFullPath(Path.Combine(directory, file));
         }
 
-        /// <summary>
-        /// A directory that belongs to the user, for when the IDE reports no workspace.
-        /// </summary>
-        private static string SafeUserFolder()
+        private void RequireCurrentBridge(BridgeServer owner)
         {
-            try
-            {
-                var profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-                if (!string.IsNullOrEmpty(profile) && Directory.Exists(profile))
-                    return profile.TrimEnd('\\');
-            }
-            catch (Exception) { }
+            ThreadHelper.ThrowIfNotOnUIThread();
+            if (_server != owner || _boundSolution == null ||
+                !string.Equals(_boundSolution, CurrentSolution(out _), StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("The active solution changed. Reconnect from the intended solution.");
+        }
 
-            // Last resort, and still not the IDE's own directory.
-            return Path.GetTempPath().TrimEnd('\\');
+        private void CheckCurrentBridge(BridgeServer owner)
+        {
+            JoinableTaskFactory.Run(async () =>
+            {
+                await JoinableTaskFactory.SwitchToMainThreadAsync(DisposalToken);
+                RequireCurrentBridge(owner);
+            });
+        }
+
+        private void StopBridge()
+        {
+            var server = _server;
+            _server = null;
+            _boundSolution = null;
+            _install = null;
+            var lifetime = _solutionLifetime;
+            _solutionLifetime = null;
+            try { lifetime?.Cancel(); } catch (Exception ex) { Log(ex.Message); }
+            finally { lifetime?.Dispose(); }
+            try { server?.Dispose(); } catch (Exception ex) { Log(ex.Message); }
+            try { _jobs?.Dispose(); } catch (Exception ex) { Log(ex.Message); }
+            try { _lock?.Delete(BridgeInstaller.HookDirectory); } catch (Exception ex) { Log(ex.Message); }
+            _lock = null;
+            if (server != null)
+                try { File.Delete(BridgeInstaller.StartScriptPath); } catch (Exception ex) { Log(ex.Message); }
+        }
+
+        private void Unsubscribe()
+        {
+            if (_solutionEvents == 0) return;
+            try { _solution.UnadviseSolutionEvents(_solutionEvents); }
+            catch (Exception ex) { Log("solution events: " + ex.Message); }
+            _solutionEvents = 0;
+        }
+
+        // Revoke credentials at close, even for a second .sln in the same
+        // directory. A new solution must get a fresh bridge and job history.
+        private sealed class SolutionEvents : IVsSolutionEvents
+        {
+            private readonly DeepSeekHarnessPackage _package;
+            public SolutionEvents(DeepSeekHarnessPackage package) { _package = package; }
+            public int OnBeforeCloseSolution(object reserved)
+            {
+                _package.StopBridge();
+                return 0;
+            }
+            public int OnAfterOpenSolution(object reserved, int newSolution)
+            {
+                try { _package.StartBridge(); }
+                catch (Exception ex)
+                {
+                    _package.StopBridge();
+                    Log("failed to bind solution: " + ex.Message);
+                }
+                return 0;
+            }
+            public int OnAfterCloseSolution(object reserved) => 0;
+            public int OnAfterOpenProject(IVsHierarchy hierarchy, int added) => 0;
+            public int OnQueryCloseProject(IVsHierarchy hierarchy, int removed, ref int cancel) => 0;
+            public int OnBeforeCloseProject(IVsHierarchy hierarchy, int removed) => 0;
+            public int OnAfterLoadProject(IVsHierarchy stub, IVsHierarchy hierarchy) => 0;
+            public int OnQueryUnloadProject(IVsHierarchy hierarchy, ref int cancel) => 0;
+            public int OnBeforeUnloadProject(IVsHierarchy hierarchy, IVsHierarchy stub) => 0;
+            public int OnQueryCloseSolution(object reserved, ref int cancel) => 0;
         }
 
         /// <summary>
@@ -578,10 +687,8 @@ namespace DeepSeekHarness.VS
         {
             if (disposing)
             {
-                _jobs.Dispose();
-                try { _lock?.Delete(BridgeInstaller.HookDirectory); } catch (Exception ex) { Log(ex.Message); }
-                try { File.Delete(BridgeInstaller.StartScriptPath); } catch (Exception ex) { Log(ex.Message); }
-                try { _server?.Dispose(); } catch (Exception ex) { Log(ex.Message); }
+                Unsubscribe();
+                StopBridge();
                 Log("bridge stopped");
             }
 

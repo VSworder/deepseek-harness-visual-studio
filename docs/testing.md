@@ -1,6 +1,6 @@
 # Testing the extension
 
-Use this checklist for **0.3.0**. Record the exact VS and DSH versions,
+Use this checklist for **0.6.0**. Record the exact VS and DSH versions,
 VSIX hash, launch mode and outcome for each host. Leave untested cases marked *pending*.
 A successful build or a test against a simulated bridge cannot establish IDE compatibility.
 
@@ -10,7 +10,7 @@ A successful build or a test against a simulated bridge cannot establish IDE com
 
 Build once using the [build instructions](../README.md#build-and-test) and test the same
 x64 VSIX on both targets. For the release artifact use
-`DeepSeekHarness.VisualStudio-0.3.0.vsix`. Check its manifest for 0.3.0, both
+`DeepSeekHarness.VisualStudio-0.6.0.vsix`. Check its manifest for 0.6.0, both
 installation targets and the exclusion of VS 18.0–18.9. Record only versions
 actually exercised as tested. This release was checked on VS 2022 17.14 and
 VS 2026 18.13.
@@ -70,6 +70,7 @@ window listed in step 0 and attach to the same VS instance.
 
 ## 3. Review a real edit
 
+Save `Demo.txt` with exactly one occurrence of `before` and no unsaved edits.
 Ask DSH for one change in the disposable solution.
 
 ```text
@@ -106,7 +107,7 @@ writes and restrict all commands to disposable files. Confirm the tool DSH actua
 | --- | --- |
 | `pwsh` calling `Set-Content .\Demo.txt test` or `bash` redirecting output to `Demo.txt` | Request DSH approval and log a `vs-gate:` warning. No native diff |
 | `git status`, ordinary `dotnet build` or `dotnet test`, output under `bin` or `obj` | No extra gate prompt or VS job approval for these shell commands. Existing DSH permissions still apply |
-| A new write-like tool such as `apply_patch`, if available | Request approval and warn on first use per tool name and session |
+| A new write-like tool such as `update_file`, if available | Request approval and warn on first use per tool name and session |
 | Bridge unavailable or diff presentation fails with HTTP 503 | Request DSH approval when downstream checks would allow the call |
 | Bridge declines an unrelated workspace with HTTP 200 and `{"ask":true}` | Continue through normal DSH policy |
 
@@ -146,7 +147,7 @@ Send `{}` to each of the first three tools. Check for a JSON-RPC error or
 case, call `find_symbols` with an invalid `language` and verify the tool sets
 `result.isError` to `true` and returns a plain-text error. For successful calls check
 `warnings` and `truncated` against the [field descriptions](protocol.md#editor-queries-in-030).
-With no solution open, check for a null `solution`. With a text file active, compare
+Close the solution and verify that the bridge and its lock disappear. Reopen it and reconnect with the new credentials. With a text file active, compare
 `kind: "caret"` and its whole line with `kind: "selection"` after selecting backward
 across lines. Verify that the start precedes the exclusive end and that a non-BMP
 character takes two UTF-16 columns. A selection over 8,000 UTF-16 units should keep
@@ -207,27 +208,33 @@ From a separate terminal in the solution directory, start a new DSH process
 with the [manual patch command](../README.md#launch-from-your-own-terminal)
 without the VS launcher's bridge environment variables. With one matching VS instance
 open, repeat a rejection and `get_environment`. The same checks apply to a matching
-standalone plugin installation. Without a reachable bridge, DSH's normal policy applies.
+standalone plugin installation. Before binding, normal DSH policy applies when no related lock exists.
 Lock-only discovery should add no shell, navigation or first-use prompts.
 
 ### Check standalone plugin upgrades
 
-To run the optional mixed-version checks, install DSH 0.2.0-rc.2 and make
-sure the Git tag `v0.2.2` is available locally. Run this from the repository
+To run the optional mixed-version checks, use DSH 0.2.0-rc.2 or 0.4.0-rc.2 and make
+sure the Git tags `v0.2.2` and `v0.3.0` are available locally. Run this from the repository
 root in Windows PowerShell.
 
 ```powershell
 .\tests\run-tests.ps1 -MixedGate
 ```
 
-The checks load actual DSH profiles in isolation. They verify that one VS MCP
-client connects, use the C# bridge harness with a simulated review decision
-and dispatch an inert tool. The installed DSH approval service records a
+The checks load isolated profiles and verify that a compatible gate exposes
+VS tools. An old standalone client cannot use the new MCP endpoint. On DSH
+0.4.0-rc.2 the 0.3.0 plugin alone fails to activate because it reads `ctx.root`
+without injection. The test checks that diagnostic separately. Compatible
+cases use the C# bridge harness and an inert tool. The approval service records a
 simulated grant and rejection in an in-memory session for compatible cases.
 The tests also cover early returns from other hooks and mixed versions without
 a bridge. They do not drive the VS diff UI or write the proposed file.
 If DSH is outside the standard npm shim layout, set `DSH_TEST_ROOT` to the
 installed `@deepseek-ai/dsh` package directory.
+If local approval or tools modules have been customized, record their results
+separately. For an isolated comparison, set `DSH_TEST_STOCK_ROOT` to a directory
+containing the two matching, verified upstream packages. The fixture checks
+that both replacements load. It never modifies the installed packages.
 
 For manual verification, follow the steps below.
 
@@ -235,7 +242,12 @@ Use a disposable DSH home and test profile. Keep the user's profile unchanged.
 Check the [review protocol](protocol.md#post-permission) with an authenticated,
 in-workspace request. Omit `x-dsh-vs-review`, then try an unknown value. Expect
 HTTP 200, `accept: false` and a reason explaining how to upgrade or remove the
-old plugin. The bridge should open no diff. Verify `/mcp` still lists the tools.
+old plugin. The bridge should open no diff. Check that `/mcp/v2` lists the tools
+with an encoded `x-dsh-vs-cwd` matching the test solution. Omit the header,
+then use an unrelated directory. Both should return 403. `/mcp` returns 409.
+Switch solutions in the same VS process. The old credentials should fail on
+the new bridge with 401. Reconnect with the new token and workspace header,
+then check the solution in `get_environment`. Do not log credentials.
 
 With the current bridge and a standalone 0.2.2 plugin, check three cases in
 DSH 0.2.0-rc.2. Use a disposable target and a downstream hook that denies edits.
@@ -250,7 +262,9 @@ DSH 0.2.0-rc.2. Use a disposable target and a downstream hook that denies edits.
 Verify that the target remains untouched in every case. Remove or upgrade the
 old plugin in the test profile, restart VS and DSH, then repeat the review.
 
-With the current header and a disposable solution, submit two simultaneous
+In a disposable solution, save two temporary files with the exact text `cwd` and
+`callId` respectively. Omit the trailing newline and leave both buffers clean.
+With the current header, submit two simultaneous
 requests using the same `callId` and different target files. Set the first
 `currentContents` to the literal text `cwd` and the second to `callId`. Place
 the file text before the actual metadata fields. Leave the first dialog open
@@ -315,10 +329,132 @@ use the following requests with the same VS bridge.
    expect a clear tool error. Confirm a managed search still works. Record the
    missing workload separately from any C++ compatibility results.
 
+## Check patch review and live buffers
+
+1. Run the mixed-version checks with `DSH_TEST_ROOT` pointing at each DSH
+   package directory (0.2.0-rc.2 and 0.4.0-rc.2). Include
+   `node tests/patch-review.test.mjs` with the patch-capable runtime. Verify
+   that the host parser handles add, update, delete and move with CRLF input.
+2. In both hosts, use a disposable solution and the matching plugin. Submit a
+   two-path patch. Switch comparisons. Check that **Accept all** is disabled
+   until both have been opened. Reject and check that neither file changed.
+   Repeat with acceptance and verify that later DSH checks still run.
+3. Edit an open document without saving. Read `get_document_text` with
+   `file`, confirm `dirty` and check the edit is visible. A patch that
+   includes this file and a single-file write must both be refused. Repeat
+   with the edit made *after* the comparison opened, then click Accept.
+4. Cancel a queued request while a different diff is open. Only the queued
+   request should end. Cancel the visible review and check that both the
+   prompt and comparison close. Retry with a new request ID and the same call ID.
+5. Run `tests/intent-review.test.mjs` via `-MixedGate` with both hosts. Verify
+   home shorthand against the host resolver and simulate a file changing during
+   sandbox approval. The inert write backend must never see the stale edit.
+6. With an independent plugin, try a shared parent directory and two equally
+   ranked locks. Expect no MCP mount and no proposal sent. Repeat from the VS
+   menu to select the intended solution. A failed review request (including
+   single-file 503) or patch preview after unique discovery should ask DSH to
+   decide. Open a closer match after binding to an enclosing VS. Verify that
+   MCP and review both require reconnection rather than switching instances.
+
+## Check the additional read-only tools
+
+After creating each fixture and before opening it for the first time, run
+`node tests/semantic-vs.test.mjs --augment <folder>`. For Native.sln also run
+`node tests/project-vs.test.mjs --prepare-native <folder>` to exercise
+file-level MSVC settings. After indexing completes run both scripts with
+`--check <lock-file>` instead. Append `--missing-cpp` to the project script
+on a managed-only installation. Confirm that the suggestion list leaves the
+document and selection unchanged. Try continuing a page after switching tabs.
+Run `node tests/project-vs.test.mjs --start-reopen <lock-file>` and capture the
+printed version. Close `Consumer.cs` or `One.cpp` in VS and leave it closed. Run
+`node tests/project-vs.test.mjs --check-reopened <lock-file> <previous-version>`.
+The script reopens the document and verifies that the old version fails. Confirm that chained calls
+have distinct locations, multiply registered C++ headers report ambiguity, and
+only `get_test_failures` returns assertion messages and stacks for failed tests.
+
+Run the failing Example.sln fixture below with both runners. Query
+`list_tests` and `get_test_failures` with `{}` for the Test Explorer cache
+and with `{"jobId":"…"}` for the completed dotnet job. Expect the failing
+Addition test, its assertion message and available stack. Verify that these
+queries do not start a run or change the latest job.
+
+### Check the 0.6.0 inspection tools
+
+Use a separate disposable directory and VS experimental instance per version.
+Start with the failing Probe fixture described below. Before opening it, run
+`node tests/semantic-vs.test.mjs --augment <dir>` and then run the same
+`--augment` command for `paging-vs`, `related-vs` and `origin-vs` in order.
+
+1. Before opening documents, run `node tests/project-vs.test.mjs --check-lines <lock>`.
+   Compare tabs and focus. Run the targeted build checks below on a fresh copy.
+   Verify that the successful Consumer job retains warning DSH6001 and the
+   VisualBasic job reports DSH5001 without inheriting DSH6001.
+2. Run `node tests/compile-vs.test.mjs --check <lock>` and repeat for
+   `related-vs`, `paging-vs`, `origin-vs`, `nuget-vs` and `project-vs`.
+   Verify unchanged files, static test candidates, 207 declarations and
+   references, generated file hints, missing restore data and batch ownership.
+3. Before opening the restored Example fixture run
+   `node tests/related-vs.test.mjs --augment-mstest <dir>`.
+   Run the related, origin and NuGet checks on its own lock. Verify MSTest,
+   SDK assembly metadata and actual direct and transitive dependencies.
+   For a live generator check, add the fixture with
+   `node tests/origin-vs.test.mjs --augment-sdk <dir>`. Open First/OriginProbe.cs
+   and wait for analysis. Save the disposable solution and approve a build
+   of First if the cache is cold. Run
+   `node tests/origin-vs.test.mjs --check <lock> --require-regex` to verify
+   the exact generator identity and the generated file lookup.
+4. On VS 2026, augment the native fixture with `paging-vs` before opening it.
+   Run the closed-file check before opening Two.cpp. After indexing, repeat
+   the paging checks alongside the native source and navigation tests.
+
+### Recheck the 0.5.0 workflow
+
+1. The semantic fixture checks a real VS action preview and an integer overload
+   rename spanning three C# and VB files. Confirm the string overload stays
+   unchanged, all original text hashes match and the active buffer stays clean.
+   Retry with an expired ID, a reserved word and mixed rename/action arguments.
+2. Call `get_errors` for `Consumer.cs`. Insert an unsaved `#error` with a unique
+   message. After analysis refreshes, pass the original ID as `since`. Check
+   `added`, discard the temporary edit, and compare with the second ID. The row
+   should appear in `resolved`. Changing file scope should fail.
+3. In the failing Example.sln fixture request
+   `{"project":"First","fullyQualifiedName":"FirstCases.Works"}`. Check that
+   VS shows the exact project and name. Reject once, then request and allow it.
+   Only one passing test should appear. Repeat with `Second` and
+   `SecondCases.Addition`. Check the single intentional failure.
+4. Pass the failed job ID as `failedJobId`. Check the original project, method
+   and job in a fresh approval prompt. Verify only that method ran again.
+   Test Explorer must reject the same selection. A nonexistent dotnet method
+   must not silently run the whole suite or report success.
+
+### Check project impact, C++ includes and targeted builds
+
+1. Generate a fresh disposable solution with
+   `node tests/search-vs.test.mjs --create <empty-dir> --fail-vb`. It defines
+   a deliberate `DSH5001` build error in VisualBasic. Use a separate copy
+   for each VS installation. Open Probe.sln and wait for all three projects.
+2. Run `node tests/project-vs.test.mjs --check-build <lock>`. Leave the
+   cancellation and timeout probes alone. Follow the terminal prompts.
+   Reject Consumer, then allow Consumer, VisualBasic and the entire solution
+   in order. Check that each project prompt identifies its dependency Probe.
+   The script verifies DLLs, observed project configurations and the two
+   expected failures. Use a new fixture to repeat this test.
+3. Run `node tests/project-vs.test.mjs --check <lock>` and append
+   `--missing-cpp` for an installation without the C++ workload. Check both
+   owners of Shared.cs and the downstream path to VisualBasic. Only a loaded
+   project document may be used for a file query.
+4. On the native fixture, rerun the project check and
+   `node tests/cpp-vs.test.mjs --check <lock>`. SharedHeader.h should require
+   an explicit project. Native should find Sample.h at depth 1 followed by
+   One.cpp and Two.cpp at depth 2. Peer should find no dependents. Edit a
+   project file without saving and check the include report's `dirtyFiles`.
+   After discarding the edit, verify the marker clears. An unused function
+   such as Read in One.cpp should return a reference index warning.
+
 ## Check build and test jobs
 
 Use disposable projects only. These operations run project code under your account.
-Verify that `tools/list` marks ten queries read-only and the two editor actions,
+Verify that `tools/list` marks 25 queries read-only and the two editor actions,
 two start commands and cancellation as actions.
 
 1. In the generated **Probe.sln**, start `build_solution` with `{}`. Poll `get_job`
@@ -386,6 +522,6 @@ The live checks above exercise the actual services.
 For an optional MCP transport check, compile `tests/BridgeHarness.cs` with the C# files
 in `src/DeepSeekHarness.Bridge` and start that executable. With `@modelcontextprotocol/client`
 available to Node, run `node tests/mcp-sdk-test.mjs <port> <token>` in another terminal
-using the temporary harness credentials. Check every output line for failures and stop
+from the same working directory with the temporary credentials. Check every output line for failures and stop
 the harness afterwards. Its two simulated tools test transport only. Use step 5 for the
 actual Visual Studio tools.

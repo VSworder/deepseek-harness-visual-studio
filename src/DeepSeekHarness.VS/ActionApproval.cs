@@ -11,7 +11,7 @@ namespace DeepSeekHarness.VS
     internal static class ActionApproval
     {
         public static async Task<bool> ShowAsync(bool tests, bool explorer, string solution, string configuration,
-            int seconds, CancellationToken token)
+            int seconds, CancellationToken token, TestSelection selection, ProjectBuild build)
         {
             token.ThrowIfCancellationRequested();
             var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -25,17 +25,46 @@ namespace DeepSeekHarness.VS
             var heading = new TextBlock
             {
                 Text = explorer ? "Run all tests in Visual Studio Test Explorer using " + configuration + "?"
-                    : tests ? "Run dotnet test --no-restore on this solution?" : "Build in Visual Studio using " + configuration + "?",
+                    : tests ? "Run dotnet test --no-restore?"
+                    : (build == null ? "Build the entire solution" : "Build this project and its dependencies") +
+                      " in Visual Studio using " + configuration + "?",
                 FontSize = 16, FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap
             };
             panel.Children.Add(heading);
-            panel.Children.Add(new TextBlock
+            var scope = new StackPanel();
+            scope.Children.Add(new TextBlock
             {
-                Text = solution, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 12, 0, 12)
+                Text = "Solution: " + solution, TextWrapping = TextWrapping.Wrap
+            });
+            if (build != null)
+            {
+                scope.Children.Add(new TextBlock
+                {
+                    Text = build.Prompt, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 0)
+                });
+            }
+            if (selection != null)
+            {
+                scope.Children.Add(new TextBlock
+                {
+                    Text = (selection.projectPath == null ? "Scope: entire solution" : "Project: " + selection.projectPath) +
+                           (selection.failedJobId == null ? "" : "\nFailed methods from job " + selection.failedJobId) +
+                           (selection.methods.Length == 0 ? "\nAll tests" :
+                               "\nVSTest FullyQualifiedName equals:\n" + string.Join("\n", selection.Names)),
+                    TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 0)
+                });
+            }
+            panel.Children.Add(new ScrollViewer
+            {
+                Content = scope, MaxHeight = 185, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                Margin = new Thickness(0, 12, 0, 12)
             });
             panel.Children.Add(new TextBlock
             {
-                Text = "This can execute project code and write files with your account's permissions. " +
+                Text = (selection?.methods.Length > 0
+                           ? "All matching rows and frameworks in scope may run, including case variants. " +
+                             "Adapters may ignore the filter. Check the result warnings.\n\n" : "") +
+                       "This can execute project code and write files with your account's permissions. " +
                        "Only allow it for trusted projects. Output is returned to the requesting client.\n\n" +
                        (explorer ? "Cancelling or timing out stops the wait. Tests may continue in VS.\n\n" : "") +
                        "Timeout including this prompt: " + seconds + " seconds.",

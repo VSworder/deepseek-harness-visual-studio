@@ -22,8 +22,9 @@
  * @module @deepseek-harness-vs/dsh-plugin-vs-gate
  */
 
-import { readFileSync, readdirSync } from 'node:fs';
-import { join, relative, resolve, isAbsolute } from 'node:path';
+import { readFileSync, readdirSync, lstatSync, realpathSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { dirname, join, relative, resolve, isAbsolute } from 'node:path';
 import { request } from 'node:http';
 
 /** Cordis plugin name, used by loader diagnostics. */
@@ -40,7 +41,7 @@ const name = 'vs-gate';
 const inject = ['tools'];
 
 /** Tools whose body writes a file, and which therefore need review. */
-const GATED_TOOLS = new Set(['write', 'edit', 'str_replace_editor']);
+const GATED_TOOLS = new Set(['write', 'edit', 'str_replace_editor', 'apply_patch']);
 
 /**
  * Commands of `str_replace_editor` that do not write. `view` reads a file; gating it
@@ -66,12 +67,14 @@ const REVIEW_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 // execution object during next(), even when their module paths and contexts differ.
 const reviewing = globalThis[Symbol.for('dsh-plugin-vs-gate.reviewing')] ??= new WeakSet();
 const checked = globalThis[Symbol.for('dsh-plugin-vs-gate.checked')] ??= new WeakSet();
+const approved = globalThis[Symbol.for('dsh-plugin-vs-gate.approved-v2')] ??= new WeakMap();
 const mcpOwners = globalThis[Symbol.for('dsh-plugin-vs-gate.mcpOwners')] ??= new WeakMap();
+const mcpBindings = globalThis[Symbol.for('dsh-plugin-vs-gate.mcpBindings')] ??= new WeakMap();
 
 // A package installed in a profile can also be active under a custom entry
 // id. Compare live callbacks, not files on disk: the normal same-id overlay
 // replaces the profile entry for this launch and needs no intervention.
-const compatible = Symbol.for('dsh-plugin-vs-gate.continue-v1');
+const compatible = Symbol.for('dsh-plugin-vs-gate.continue-v2');
 Object.defineProperty(apply, compatible, { value: true });
 const CONFLICT = 'Incompatible VS gate. Update or remove the standalone dsh-plugin-vs-gate in the active DSH profile, then restart Visual Studio and DSH.';
 
@@ -106,6 +109,8 @@ function apply(ctx) {
 		}
 		yield ctx.on('tools/pre-execute', async (exec, next) => {
 			if (reviewing.has(exec)) return next();
+			if (exec.name.startsWith('mcp__vs__') && !await inMountedWorkspace(ctx, exec))
+				return { kind: 'deny', reason: WORKSPACE_CHANGED };
 			if (needsReview(exec) && hasLegacyGate(ctx)) {
 				ctx.logger.warn(CONFLICT);
 				return { kind: 'deny', reason: CONFLICT };
@@ -113,8 +118,13 @@ function apply(ctx) {
 			reviewing.add(exec);
 			try {
 				// One DSH web process can host sessions in different directories.
-				const cwd = exec.agent?.session?.header?.cwd ?? process.cwd();
-				const decision = GATED_TOOLS.has(exec.name)
+				const needsCwd = needsReview(exec) || SHELL_TOOLS.has(exec.name);
+				const activeDir = needsCwd && exec.agent && !exec.host
+					? await ctx.get?.('workingDirectory')?.ensure?.(exec.agent, exec.signal) : undefined;
+				const cwd = activeDir ?? exec.agent?.session?.header?.cwd ?? process.cwd();
+				const decision = exec.host && needsCwd
+					? (explicitBridge() ? { kind: 'ask', reason: 'Visual Studio cannot preview operations on another host.' } : undefined)
+					: GATED_TOOLS.has(exec.name)
 					? await review(ctx, exec, cwd)
 					: extraReview(ctx, exec, cwd, seenTools);
 				if (decision?.kind === 'deny' || decision?.kind === 'cancel') return decision;
@@ -127,6 +137,39 @@ function apply(ctx) {
 				reviewing.delete(exec);
 			}
 		}, { prepend: true });
+
+		// This stage runs after DSH's own approval. A synchronous tools.guard
+		// cannot ask the IDE about edits made during that second prompt.
+		const inFlight = new WeakMap();
+		yield ctx.on('tools/execute', async (exec, next) => {
+			if (exec.name.startsWith('mcp__vs__') && !await inMountedWorkspace(ctx, exec))
+				throw new Error(WORKSPACE_CHANGED);
+			const proposal = approved.get(exec);
+			if (!proposal) return next();
+			approved.delete(exec);
+			await recheck(ctx, exec, proposal, proposal.payload);
+			inFlight.set(exec, { proposal, seen: new Set() });
+			try {
+				return await next();
+			} finally {
+				inFlight.delete(exec);
+			}
+		});
+
+		// DSH's filesystem tools may still await sandbox approval inside
+		// execute(). The intent waterfall runs after that wait and receives
+		// the resolved target and the original execution on both DSH versions.
+		for (const event of ['fs/write-intent', 'fs/edit-intent', 'fs/delete-intent']) {
+			yield ctx.on(event, async (target, exec, next) => {
+				const active = inFlight.get(exec);
+				if (!active) return next();
+				const intent = await next(); // Preserve native version guards and refusals.
+				const path = processPath(ctx.get?.('fs'), target);
+				const payload = intentPayload(active, path);
+				await recheck(ctx, exec, active.proposal, payload);
+				return intent;
+			}, { prepend: true });
+		}
 
 		yield mountVisualStudioTools(ctx);
 	}, 'vs-gate lifecycle');
@@ -153,9 +196,13 @@ function mountVisualStudioTools(ctx) {
 	const loader = ctx.get?.('loader');
 	if (loader === undefined || typeof loader.import !== 'function') return () => {};
 
-	const root = ctx.root ?? ctx;
+	// Newer Cordis exposes the shared root as Context.root. Accessing a
+	// missing named service through the context proxy is an error.
+	const root = ctx[Symbol.for('cordis.root')] ?? ctx.root ?? ctx;
 	if (mcpOwners.has(root)) return () => {};
 	mcpOwners.set(root, ctx);
+	const launchDirectory = process.cwd();
+	let reported = false;
 	let timer;
 	let giveUp;
 	let settled = false;
@@ -166,8 +213,17 @@ function mountVisualStudioTools(ctx) {
 		// Whichever bridge is best right now. This client needs a concrete URL up front, so
 		// unlike the gate - which rediscovers on every call - it can only be pointed at a
 		// Visual Studio that already exists.
-		const target = bridgeCandidates()[0];
-		if (target === undefined) return;
+		const candidates = bridgeCandidates(launchDirectory);
+		const target = candidates[0];
+		if (!target) return;
+		// A parent containing several solutions does not identify one IDE.
+		// Only an exact workspace or one enclosing the startup directory
+		// qualifies for discovery. A tie needs the explicit VS launcher.
+		if (!uniqueBridge(candidates)) {
+			if (!reported) ctx.logger?.warn?.('vs-gate: no unique matching VS workspace. Start from the intended VS instance.');
+			reported = true;
+			return;
+		}
 
 		settled = true;
 		clearInterval(timer);
@@ -189,11 +245,14 @@ function mountVisualStudioTools(ctx) {
 				ctx.logger.warn(CONFLICT);
 				return;
 			}
+			mcpBindings.set(root, { directory: realpathSync(launchDirectory), target });
 			await ctx.plugin(client, {
 				serverName: 'vs',
 				transport: 'streamable-http',
-				url: `http://127.0.0.1:${target.port}/mcp`,
-				headers: { 'x-dsh-vs-authorization': target.token },
+				// A legacy VSIX cannot rotate the endpoint when switching solutions.
+				// Use a distinct route so it cannot silently accept this mount.
+				url: `http://127.0.0.1:${target.port}/mcp/v2`,
+				headers: { 'x-dsh-vs-authorization': target.token, 'x-dsh-vs-cwd': encodeURIComponent(launchDirectory) },
 				// Visual Studio can close while the session lives on, and a client that refused
 				// to start without its server would take the session down with it.
 				failOnStartupError: false
@@ -223,10 +282,37 @@ function mountVisualStudioTools(ctx) {
 	attempt();
 
 	return () => {
-		if (mcpOwners.get(root) === ctx) mcpOwners.delete(root);
+		if (mcpOwners.get(root) === ctx) {
+			mcpOwners.delete(root);
+			mcpBindings.delete(root);
+		}
 		clearInterval(timer);
 		clearTimeout(giveUp);
 	};
+}
+
+const WORKSPACE_CHANGED = 'VS tools are bound to a different workspace. Reconnect from the intended solution.';
+
+function sameBridge(a, b) {
+	return !!a && !!b && a.port === b.port && a.token === b.token;
+}
+
+// The MCP client is process-wide, whereas a web host can switch workspaces
+// between calls, or while an action is waiting for the user's decision.
+async function inMountedWorkspace(ctx, exec) {
+	const root = ctx[Symbol.for('cordis.root')] ?? ctx.root ?? ctx;
+	if (!mcpOwners.has(root)) return true; // No MCP client mounted by this gate.
+	const bound = mcpBindings.get(root);
+	if (!bound || exec.host) return false;
+	try {
+		const active = exec.agent && await ctx.get?.('workingDirectory')?.ensure?.(exec.agent, exec.signal);
+		const cwd = active ?? exec.agent?.session?.header?.cwd ?? (exec.agent ? undefined : process.cwd());
+		return typeof cwd === 'string' && isAbsolute(cwd) && normalise(realpathSync(cwd)) === normalise(bound.directory)
+			&& sameBridge(bound.target, uniqueBridge(bridgeCandidates(cwd)));
+	} catch (error) {
+		ctx.logger?.warn?.('vs-gate: could not verify active workspace: ' + error.name);
+		return false;
+	}
 }
 
 // Extra checks are opt-in through the extension's launcher. A discovered lock
@@ -250,7 +336,7 @@ function extraReview(ctx, exec, cwd, seenTools) {
 		return { kind: 'ask', reason: 'This command may change workspace files. Use write/edit for Visual Studio diff review.' };
 	}
 
-	// Match common spellings such as apply_patch, multiEdit and mcp__server__write_file.
+	// Match common spellings such as multiEdit and mcp__server__write_file.
 	// Do not warn for every new read-only MCP server or for ordinary job tools.
 	if (!possibleFileTool(tool, exec.arguments)) return;
 	const session = exec.agent?.session ?? ctx;
@@ -341,92 +427,223 @@ function writesFiles([command, ...args], writes, cwd, dir, depth) {
 		&& operands.some(writes);
 }
 
+// Parse and match hunks with the host's own version of DSH. No filesystem
+// mutations or temporary targets are needed to produce the entire preview.
+async function patchChanges(ctx, input, cwd) {
+	if (typeof input !== 'string' || input.length > 4 * 1024 * 1024) throw new Error('Invalid patch');
+	const { parsePatch, applyHunks } = await ctx.get('loader').import('@deepseek-ai/dsh-fs-patch');
+	const changes = [];
+	const visited = new Set();
+	let size = 0;
+	const root = realpathSync(cwd);
+	function preview(path, operation, proposed) {
+		if (!path || /^~|^\\\\|^\/\/|\0/.test(path)) throw new Error('Unsupported patch path');
+		const filePath = resolve(cwd, path);
+		const rel = relative(cwd, filePath);
+		if (!rel || isAbsolute(rel) || /^\.\.(?:[\\/]|$)/.test(rel) || rel.includes(':'))
+			throw new Error('Patch is outside the session directory');
+		const key = normalise(filePath);
+		if (visited.has(key) || visited.size >= 64) throw new Error('Duplicate or excessive patch paths');
+		visited.add(key);
+		const stat = lstatSync(filePath, { throwIfNoEntry: false });
+		if (operation === 'create' ? stat : (!stat?.isFile() || stat.size > 4 * 1024 * 1024))
+			throw new Error('Unexpected patch target');
+		let parent = dirname(filePath);
+		while (parent !== cwd && !lstatSync(parent, { throwIfNoEntry: false })) {
+			if (dirname(parent) === parent) throw new Error('Missing workspace');
+			parent = dirname(parent);
+		}
+		if (normalise(realpathSync(parent)) !== normalise(resolve(root, relative(cwd, parent))))
+			throw new Error('Patch traverses a link');
+		const currentContents = stat ? new TextDecoder('utf-8', { fatal: true }).decode(readFileSync(filePath)) : '';
+		if (currentContents.includes('\0')) throw new Error('Binary patch source');
+		const newContents = proposed(currentContents);
+		if (typeof newContents !== 'string' || newContents.includes('\0') ||
+			(size += currentContents.length + newContents.length) > 8 * 1024 * 1024)
+			throw new Error('Invalid or excessive patch content');
+		changes.push({ operation, filePath, currentContents, newContents });
+	}
+	for (const op of parsePatch(input)) {
+		if (op.kind === 'add') preview(op.path, 'create', () => op.content);
+		else if (op.kind === 'delete') preview(op.path, 'delete', () => '');
+		else if (op.kind === 'update') {
+			const updated = current => {
+				const result = applyHunks(toLf(current), op.hunks);
+				if (!result.ok) throw new Error('Hunk mismatch');
+				return restoreLineEndings(result.after, usesCrlf(current));
+			};
+			if (op.moveTo === undefined) preview(op.path, 'update', updated);
+			else {
+				let moved;
+				preview(op.path, 'delete', current => { moved = updated(current); return ''; });
+				preview(op.moveTo, 'create', () => moved);
+			}
+		} else throw new Error('Unknown patch operation');
+	}
+	if (!changes.length) throw new Error('Empty patch');
+	return changes;
+}
+
+// DSH 0.2 treats "~" as a literal path segment. DSH 0.4 expands it on
+// the local host. Only the active provider knows which file it will touch.
+function processPath(fs, target) {
+	const path = fs?.processPath?.(target);
+	if (typeof path !== 'string' || !isAbsolute(path))
+		throw new Error('Visual Studio cannot verify this filesystem target.');
+	return path;
+}
+
+async function reviewPath(ctx, exec, cwd, path) {
+	const fs = ctx.get?.('fs');
+	if ((exec.name === 'write' || exec.name === 'edit') && typeof fs?.resolve === 'function') {
+		const target = await fs.resolve(path, { cwd, signal: exec.signal });
+		return processPath(fs, target);
+	}
+	// Third-party adapters may implement their own path grammar.
+	if (/^~(?:[\\/]|$)/.test(path)) throw new Error('Ambiguous home directory.');
+	return resolve(cwd, path);
+}
+
+async function recheck(ctx, exec, proposal, payload) {
+	const cwd = exec.agent && !exec.host
+		? await ctx.get?.('workingDirectory')?.ensure?.(exec.agent, exec.signal) : undefined;
+	const directory = cwd ?? exec.agent?.session?.header?.cwd ?? process.cwd();
+	if (exec.host || normalise(directory) !== normalise(proposal.payload.cwd) ||
+		exec.name !== proposal.payload.toolName || JSON.stringify(exec.arguments) !== proposal.args)
+		throw new Error('The reviewed request or workspace changed. Retry the edit.');
+	const result = await ask(proposal.target, payload, exec.signal, true);
+	if (exec.signal?.aborted) throw exec.signal.reason;
+	if (result?.valid !== true)
+		throw new Error(result?.reason || 'Visual Studio could not revalidate the approved edit.');
+}
+
+function intentPayload({ proposal, seen }, path) {
+	const payload = proposal.payload;
+	const key = normalise(path);
+	const change = (payload.changes ?? [payload]).find(item => normalise(item.filePath) === key);
+	if (!change) throw new Error('The filesystem target changed after Visual Studio review. Retry the edit.');
+	if (!payload.changes) return payload;
+	// DSH preflights the batch and then commits one operation at a time.
+	// Recheck the entire batch at the first intent and at the start of
+	// commit. Later intents must not compare already committed preimages.
+	const first = seen.size === 0 || (seen.size === payload.changes.length && seen.values().next().value === key);
+	seen.add(key);
+	return first ? payload : { ...payload, changes: [change] };
+}
+
 /** The decision for one call, or undefined when this plugin has no opinion. */
 async function review(ctx, exec, cwd) {
-	const args = exec.arguments;
-	if (args === null || typeof args !== 'object') return undefined;
+	if (!needsReview(exec) || exec.arguments === null || typeof exec.arguments !== 'object') return undefined;
+	if (exec.signal?.aborted) return { kind: 'cancel' };
+	const candidates = reviewCandidates(cwd);
+	const target = uniqueBridge(candidates);
+	// A more specific VS instance can open while a standalone MCP client
+	// is running. Never split a single workspace's reads and reviews.
+	const bound = mcpBindings.get(ctx[Symbol.for('cordis.root')] ?? ctx.root ?? ctx);
+	if (bound && !sameBridge(bound.target, target)) {
+		let sameDirectory;
+		try { sameDirectory = normalise(realpathSync(cwd)) === normalise(bound.directory); }
+		catch { return { kind: 'deny', reason: WORKSPACE_CHANGED }; }
+		if (sameDirectory) return { kind: 'deny', reason: WORKSPACE_CHANGED };
+	}
+	if (!candidates.length) return undefined; // No relevant VS instance. Keep normal DSH policy.
+	if (!target) {
+		const reason = 'No unique Visual Studio workspace for this review. Start from the intended VS instance.';
+		ctx.logger?.warn?.('vs-gate: ' + reason);
+		return { kind: 'deny', reason };
+	}
 
-	// `str_replace_editor` addresses its target as `path`; `write` and `edit` use `file_path`.
-	const path = exec.name === 'str_replace_editor' ? args.path : args.file_path;
+	// Capture the exact arguments before awaiting the parser, path resolver
+	// or reviewer. Never grant approval to an object changed while waiting.
+	const toolName = exec.name;
+	const serialized = JSON.stringify(exec.arguments);
+	const args = JSON.parse(serialized);
+	if (toolName === 'apply_patch') {
+		try {
+			const changes = await patchChanges(ctx, args.input, cwd);
+			return await submit(ctx, exec, target, { changes, cwd, callId: exec.callId, toolName }, serialized);
+		} catch (error) {
+			const reason = 'Cannot preview this patch in Visual Studio. Check paths and patch syntax or use write/edit.';
+			ctx.logger?.warn?.('vs-gate: ' + reason + ' (' + error.name + ')');
+			return target.expected ? {kind:'deny', reason} : UNAVAILABLE;
+		}
+	}
+
+	const path = toolName === 'str_replace_editor' ? args.path : args.file_path;
 	if (typeof path !== 'string' || path.length === 0) return undefined;
-	const filePath = resolve(cwd, path);
 
-	if (exec.name === 'str_replace_editor' && READ_ONLY_COMMANDS.has(args.command)) return undefined;
-
-	const candidates = bridgeCandidates(cwd);
-	if (candidates.length === 0) {
-		// No Visual Studio is reachable. Mounted by the extension, this cannot happen; found
-		// through a lock file, it means no instance is open. Either way this plugin's whole
-		// job is to route a change to that window, and with no window there is nothing to
-		// say - so it says nothing and the harness decides, exactly as if it were not
-		// installed. Answering `ask` here would put a prompt in front of every edit for a
-		// plugin the user installed to review edits, which is worse than useless.
-		return undefined;
+	let filePath;
+	try {
+		filePath = await reviewPath(ctx, exec, cwd, path);
+	} catch (error) {
+		if (exec.signal?.aborted) return { kind: 'cancel' };
+		const reason = 'Cannot resolve the exact file for Visual Studio review. Use an explicit local file path.';
+		ctx.logger?.warn?.('vs-gate: ' + reason + ' (' + error.name + ')');
+		return { kind: 'deny', reason };
 	}
 
 	// Only a missing file can safely be shown as a new file.
 	let current = '';
+	let operation = 'update';
 	try {
 		current = new TextDecoder('utf-8', { fatal: true }).decode(readFileSync(filePath));
 	} catch (error) {
+		operation = 'create';
 		if (error.code !== 'ENOENT') {
 			ctx.logger.warn(`vs-gate: cannot read file for review (${error.code})`);
-			return candidates[0].expected ? UNAVAILABLE : undefined;
+			return UNAVAILABLE;
 		}
 	}
 
-	const proposed = rebuild(exec.name, args, current);
+	const proposed = rebuild(toolName, args, current);
 	if (proposed === undefined) {
-		// DSH itself refuses empty, unmatched or ambiguous edits. A new editor
-		// command, on the other hand, might write in a way we cannot preview.
-		if (candidates[0].expected && exec.name === 'str_replace_editor'
-			&& !['create', 'str_replace', 'insert'].includes(args.command)) {
+		if (toolName === 'str_replace_editor' && !['create', 'str_replace', 'insert'].includes(args.command)) {
 			ctx.logger.warn('vs-gate: unknown str_replace_editor command, requesting DSH approval');
 			return UNAVAILABLE;
 		}
-		return undefined;
+		// DSH matches against the file again after its own permission checks.
+		// A later edit could turn a miss into a write with no reviewed snapshot.
+		const reason = 'Cannot preview this edit in Visual Studio. Read the file again, check the match or insertion line and retry.';
+		ctx.logger?.warn?.('vs-gate: ' + reason);
+		return { kind: 'deny', reason };
 	}
 
 	const payload = {
 		filePath,
+		operation,
 		currentContents: current,
 		newContents: proposed,
-		toolName: exec.name,
+		toolName,
 		callId: exec.callId,
 		cwd
 	};
 
-	// Try each candidate until one answers. Discovery cannot test liveness without a
-	// request, so the request is the test: a lock file left by a closed Visual Studio
-	// simply fails and the next candidate is tried, and a lock file is therefore never
-	// worth deleting to stay correct.
-	let lastError;
-	for (const target of candidates) {
+	return submit(ctx, exec, target, payload, serialized);
+}
+
+async function submit(ctx, exec, target, payload, serialized) {
+	// File contents belong only to the selected instance, even if it closes.
+	if (exec.signal?.aborted) return { kind: 'cancel' };
+	let verdict;
+	try {
+		verdict = await ask(target, payload, exec.signal);
 		if (exec.signal?.aborted) return { kind: 'cancel' };
-		try {
-			const verdict = await ask(target, payload, exec.signal);
-			// The bridge's "ask" means this workspace is not its own. It is
-			// neither a rejection nor a request to force an approval prompt.
-			if (verdict?.ask === true && verdict.accept === undefined) return undefined;
-			if (typeof verdict?.accept !== 'boolean' || verdict.ask !== undefined) {
-				throw new Error('invalid /permission verdict');
-			}
-			if (verdict.accept) return undefined;
-			const reason = typeof verdict.reason === 'string' && verdict.reason.trim();
-			return { kind: 'deny', reason: reason || 'Rejected in the Visual Studio diff' };
-		} catch (error) {
-			if (exec.signal?.aborted) return { kind: 'cancel' };
-			lastError = error;
-		}
+		if (verdict?.ask === true && verdict.accept === undefined) return undefined;
+		if (typeof verdict?.accept !== 'boolean' || verdict.ask !== undefined)
+			throw new Error('invalid /permission verdict');
+	} catch (error) {
+		if (exec.signal?.aborted) return { kind: 'cancel' };
+		ctx.logger?.warn?.('vs-gate: review request failed: ' + (error?.message ?? error));
+		return UNAVAILABLE;
 	}
-
-	ctx.logger?.warn?.(`vs-gate: review request failed: ${lastError?.message ?? lastError}`);
-
-	// Every candidate failed. What that means depends on who put this plugin here. The
-	// extension started this session expecting a window, so a user who asked for review and
-	// silently did not get one must be told - hence `ask`. A standalone install that found a
-	// Visual Studio and then lost it is back to "no window", which is not its business.
-	return candidates[0].expected === true ? UNAVAILABLE : undefined;
+	if (!verdict.accept) {
+		const reason = typeof verdict.reason === 'string' && verdict.reason.trim();
+		return { kind: 'deny', reason: reason || 'Rejected in the Visual Studio diff' };
+	}
+	if (exec.name !== payload.toolName || JSON.stringify(exec.arguments) !== serialized)
+		return { kind: 'deny', reason: 'The request changed during Visual Studio review. Retry the edit.' };
+	approved.set(exec, { target, payload, args: serialized });
+	return undefined;
 }
 
 // --- the proposal ----------------------------------------------------------------
@@ -512,8 +729,7 @@ function applyLiteral(current, oldText, newText, replaceAll) {
 
 	const occurrences = body.split(oldNorm).length - 1;
 	if (occurrences === 0) return undefined;
-	// The harness rejects an ambiguous edit unless replace_all is set, so it would write
-	// nothing; there is no change to review.
+	// Ambiguous edits require explicit replace_all.
 	if (!replaceAll && occurrences > 1) return undefined;
 
 	return restoreLineEndings(body.split(oldNorm).join(newNorm), crlf);
@@ -548,15 +764,22 @@ function bridgeCandidates(cwd = process.cwd()) {
 	return target ? [target] : scanLockFiles(cwd);
 }
 
+// A proposal includes full file contents. Never send it to an unrelated
+// discovered IDE, including when the matching instance has just closed.
+function reviewCandidates(cwd) {
+	return bridgeCandidates(cwd).filter(target => target.expected || target.score > 0);
+}
+
+// A session in a shared parent cannot identify an IDE. Equally ranked
+// workspaces also require an explicit choice via the VS launcher.
+function uniqueBridge(candidates) {
+	const [first, second] = candidates;
+	if (first?.expected || (first?.score >= 2 && first.score !== second?.score)) return first;
+}
+
 /**
- * Bridges advertised by lock files, ranked by how well their workspace matches this
- * process's directory.
- *
- * Liveness is deliberately not checked here. Node cannot open a socket synchronously, and a
- * failed request is the same evidence an explicit probe would produce - so the request *is*
- * the probe, and the caller moves to the next candidate. That also means a lock file left
- * behind by a Visual Studio that has since closed costs one refused connection and nothing
- * else, which is why nothing needs to clean them up for this to stay correct.
+ * Rank the advertised workspace roots. A failed request to the chosen bridge
+ * never authorizes sending the proposal to a less specific workspace.
  */
 function scanLockFiles(sessionDir) {
 	const base = process.env.LOCALAPPDATA;
@@ -592,8 +815,7 @@ function scanLockFiles(sessionDir) {
 		}
 	}
 
-	// Highest score first. Ties keep discovery order, which is fine: the first that answers
-	// is the one the user gets, and a second Visual Studio is a rare configuration.
+	// Keep ties visible to uniqueBridge.
 	return found.sort((left, right) => right.score - left.score);
 }
 
@@ -627,19 +849,24 @@ function workspaceScore(folders, cwd) {
 }
 
 /** Ask the extension to review one proposal and resolve to its verdict. */
-function ask(target, payload, signal) {
+function ask(target, payload, signal, recheck = false) {
 	return new Promise((resolvePromise, rejectPromise) => {
+		const id = randomUUID();
+		const headers = {
+			'x-dsh-vs-authorization': target.token,
+			'x-dsh-vs-review': 'continue-v2',
+			'x-dsh-vs-request-id': id
+		};
 		const body = Buffer.from(JSON.stringify(payload), 'utf8');
 		const req = request({
 			host: '127.0.0.1',
 			port: target.port,
-			path: '/permission',
+			path: recheck ? '/permission/check' : '/permission',
 			method: 'POST',
 			headers: {
 				'content-type': 'application/json; charset=utf-8',
 				'content-length': body.length,
-				'x-dsh-vs-authorization': target.token,
-				'x-dsh-vs-review': 'continue-v1'
+				...headers
 			}
 		}, (res) => {
 			const chunks = [];
@@ -661,11 +888,17 @@ function ask(target, payload, signal) {
 
 		// A user reading a diff can take arbitrarily long, so the wait is generous; the
 		// caller's signal still wins, because a cancelled call must not hold a request open.
-		const timeout = setTimeout(() => {
-			req.destroy(new Error('review timed out'));
-		}, REVIEW_TIMEOUT_MS);
-
-		const abort = () => req.destroy(new Error('call cancelled'));
+		// Closing a socket alone cannot wake an HttpListener handler waiting on a UI task.
+		const abort = () => {
+			if (req.destroyed) return;
+			const cancel = request({ host: '127.0.0.1', port: target.port, path: '/permission/cancel',
+				method: 'POST', headers, agent: false, timeout: 3000 }, res => res.resume());
+			cancel.on('timeout', () => cancel.destroy(new Error('cancel timed out')));
+			cancel.on('error', error => console.warn('vs-gate: could not withdraw review: ' + error.message));
+			cancel.end();
+			req.destroy(new Error('review cancelled or timed out'));
+		};
+		const timeout = setTimeout(abort, recheck ? 15000 : REVIEW_TIMEOUT_MS);
 		signal?.addEventListener('abort', abort, { once: true });
 
 		req.on('error', (error) => {
@@ -679,6 +912,7 @@ function ask(target, payload, signal) {
 		});
 
 		req.end(body);
+		if (signal?.aborted) abort();
 	});
 }
 

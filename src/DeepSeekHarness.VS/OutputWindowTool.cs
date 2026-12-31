@@ -37,6 +37,9 @@ namespace DeepSeekHarness.VS
             return OutputReports.Tail(query, ReadSample(services, query));
         }
 
+        internal static string BuildSample(IServiceProvider services) =>
+            ReadSample(services, new OutputQuery("build", OutputQuery.Limit)) ?? "";
+
         private sealed class OutputUnavailableException : InvalidOperationException
         {
             public OutputUnavailableException(string message, Exception cause) : base(message, cause) { }

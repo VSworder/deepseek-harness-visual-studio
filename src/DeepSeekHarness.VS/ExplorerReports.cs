@@ -1,6 +1,8 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestWindow.Extensibility;
 
@@ -25,7 +27,7 @@ namespace DeepSeekHarness.VS
         // The public IOperation contract exposes lifecycle and duration, but
         // no per-run counts. Read only the known TestWindow response shape.
         // Missing or changed metadata cannot turn a global snapshot into a pass.
-        private static object Read(object value, string property)
+        internal static object Read(object value, string property)
         {
             for (var type = value?.GetType(); type != null; type = type.BaseType)
             {
@@ -75,7 +77,118 @@ namespace DeepSeekHarness.VS
             else if (pass + fail == 0) warnings.Add("No tests passed or failed.");
             else if (other > 0) warnings.Add("Some tests have an unknown outcome.");
             else if (runSucceeded == false && fail == 0) warnings.Add("Test Explorer reported an unsuccessful run.");
-            if (fail > 0) warnings.Add("Inspect Test Explorer for individual failures and stack traces.");
+            if (fail > 0) warnings.Add("Inspect Test Explorer or call get_test_failures for its current cached failures.");
+        }
+    }
+
+    // VS 17.14 and 18.13 export IUnitTestNotifyChanged on the same MEF part
+    // as the internal IVsTestService. Query the existing store only. Do not
+    // request discovery, activate the window or issue any test command.
+    internal sealed class ExplorerCatalog
+    {
+        internal readonly List<object> Rows = new List<object>();
+        internal readonly List<string> Warnings = new List<string>();
+        internal bool Truncated;
+
+        private string Text(object value, string field, int limit = 512)
+        {
+            var text = ExplorerReports.Read(value, field) as string;
+            if (text == null || text.Length <= limit) return text;
+            Truncated = true;
+            return text.Substring(0, char.IsHighSurrogate(text[limit - 1]) ? limit - 1 : limit);
+        }
+
+        private static async Task<IEnumerable> QueryAsync(object service, MethodInfo method, params object[] args)
+        {
+            if (!(method.Invoke(service, args) is Task task))
+                throw new InvalidOperationException("Unsupported Test Explorer query contract.");
+            await task.ConfigureAwait(false);
+            return ExplorerReports.Read(task, "Result") as IEnumerable
+                ?? throw new InvalidOperationException("Test Explorer did not return a cached result.");
+        }
+
+        private static bool Matches(string text, string filter) =>
+            filter == null || text?.IndexOf(filter, StringComparison.OrdinalIgnoreCase) >= 0;
+
+        private void AddFailure(object node, object result, string outcome)
+        {
+            Rows.Add(new
+            {
+                name = Text(result, "DisplayName") ?? Text(node, "DisplayName"),
+                fullyQualifiedName = Text(node, "FullyQualifiedName"), project = Text(node, "ProjectName"),
+                targetFramework = Text(node, "TargetFramework", 120), outcome,
+                stale = ExplorerReports.Read(node, "IsStale") as bool?,
+                message = Text(result, "ErrorMessage", 1536), stackTrace = Text(result, "ErrorStackTrace", 3072)
+            });
+        }
+
+        internal async Task ReadAsync(object service, Type contract, Type details, bool failuresOnly,
+            string filter, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            var read = contract?.GetMethod("GetTestsAsync");
+            var all = read?.GetParameters()[0].ParameterType.GetProperty("AllTests",
+                BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)?.GetValue(null);
+            if (read == null || all == null)
+                throw new InvalidOperationException("This Visual Studio version lacks the Test Explorer query API.");
+            if (contract.GetProperty("IsServiceAvailable")?.GetValue(service) as bool? != true)
+                throw new InvalidOperationException("Test Explorer has no active store. Wait for discovery or pass a completed dotnet test jobId.");
+            var queryDetails = details?.GetMethod("GetTestResultDetailsAsync");
+            var nodes = await QueryAsync(service, read, all, token).ConfigureAwait(false);
+            int seen = 0;
+            bool missingDetails = false;
+            foreach (var node in nodes)
+            {
+                token.ThrowIfCancellationRequested();
+                if (!(ExplorerReports.Read(node, "IsTest") is bool isTest))
+                    throw new InvalidOperationException("Unsupported Test Explorer row schema.");
+                if (!isTest) continue;
+                seen++;
+                var outcome = ExplorerReports.Read(node, "Outcome")?.ToString()
+                    ?? throw new InvalidOperationException("Test Explorer did not report outcomes.");
+                if (failuresOnly && outcome != "Failed") continue;
+                var full = ExplorerReports.Read(node, "FullyQualifiedName") as string;
+                var display = ExplorerReports.Read(node, "DisplayName") as string;
+                bool parentMatches = Matches(display, filter) || Matches(full, filter);
+                if (!failuresOnly)
+                {
+                    if (!parentMatches) continue;
+                    if (Rows.Count == 200) { Truncated = true; break; }
+                    Rows.Add(new { name = Text(node, "DisplayName"), fullyQualifiedName = Text(node, "FullyQualifiedName"),
+                        project = Text(node, "ProjectName"), targetFramework = Text(node, "TargetFramework", 120),
+                        outcome, stale = ExplorerReports.Read(node, "IsStale") as bool?,
+                        running = ExplorerReports.Read(node, "IsRunning") as bool?,
+                        pending = ExplorerReports.Read(node, "IsPending") as bool? });
+                    continue;
+                }
+                bool hasFailures = false, atLimit = false;
+                if (queryDetails != null)
+                {
+                    // A data row may match the filter even when its parent does not.
+                    // viewId is nullable. No view is active on the caller's behalf.
+                    var results = await QueryAsync(service, queryDetails, node, null, token).ConfigureAwait(false);
+                    foreach (var result in results)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        if (ExplorerReports.Read(result, "Outcome")?.ToString() != "Failed") continue;
+                        hasFailures = true;
+                        if (!parentMatches && !Matches(ExplorerReports.Read(result, "DisplayName") as string, filter)) continue;
+                        if (Rows.Count == 20) { atLimit = true; break; }
+                        AddFailure(node, result, outcome);
+                    }
+                }
+                if (atLimit) { Truncated = true; break; }
+                if (!hasFailures)
+                {
+                    missingDetails = true;
+                    if (!parentMatches) continue;
+                    if (Rows.Count == 20) { Truncated = true; break; }
+                    AddFailure(node, null, outcome);
+                }
+            }
+            if (seen == 0) Warnings.Add("No tests in the current Test Explorer snapshot. No discovery was requested.");
+            if (missingDetails) Warnings.Add("Some failing tests have no cached result details.");
+            if (failuresOnly) Warnings.Add("Current Test Explorer snapshot. It can include earlier runs and does not establish a job outcome.");
         }
     }
 

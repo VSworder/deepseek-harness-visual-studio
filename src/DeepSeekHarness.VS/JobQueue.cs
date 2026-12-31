@@ -129,6 +129,22 @@ namespace DeepSeekHarness.VS
             lock (_sync) return Snapshot(job);
         }
 
+        // Only published terminal results are immutable. Never substitute the
+        // current Test Explorer snapshot for a missing or expired job.
+        internal object CompletedTestResult(string id)
+        {
+            lock (_sync)
+            {
+                var job = _recent.FirstOrDefault(j => j.Id == id)
+                    ?? throw new ArgumentException("Unknown or expired jobId for this Visual Studio instance.");
+                if (job.Tool != "run_tests")
+                    throw new ArgumentException("Expected a run_tests jobId.");
+                if ((job.State != "succeeded" && job.State != "failed") || job.Result == null)
+                    throw new InvalidOperationException("No completed test report. Check get_job for the state and error.");
+                return job.Result;
+            }
+        }
+
         private void RequestStop(Job job, string reason)
         {
             lock (_sync)

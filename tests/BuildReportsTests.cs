@@ -1,4 +1,4 @@
-// Compile with BuildReports.cs, IdeReports.cs and System.Web.Extensions.dll.
+// Compile with ProjectBuild.cs, BuildReports.cs, IdeReports.cs and System.Web.Extensions.dll.
 // All events are synthetic. This harness never starts a Visual Studio build.
 using System;
 using System.Linq;
@@ -161,6 +161,17 @@ Build FAILED. 7 errors";
 
     private static int Main()
     {
+        const string earlier = "1>Old.cs(1,3): error CS0001: previous\r\n";
+        const string current = "2>Now.cs(5,2): warning CS4321: this job\r\n2>New.vb(6): 错误 BC1111: 错误\n";
+        var scoped = Read(BuildReports.ForJob(earlier, earlier + current));
+        var findings = ((object[])scoped["diagnostics"]).Cast<Json>().ToArray();
+        Check((string)scoped["status"] == "appended" && findings.Length == 2, "append boundary");
+        Check((string)findings[0]["severity"] == "warning" && (string)findings[1]["code"] == "BC1111", "localized error and warning");
+        scoped = Read(BuildReports.ForJob(earlier, "reset\n" + earlier + current));
+        Check((string)scoped["status"] == "replaced" && ((object[])scoped["diagnostics"]).Length == 2, "omit stale rows on replacement");
+        Check(((object[])Read(BuildReports.ForJob(null, current))["diagnostics"]).Length == 0, "unknown baseline");
+        Check(((object[])Read(BuildReports.ForJob(earlier, earlier))["diagnostics"]).Length == 0, "unchanged pane");
+        Check((string)Read(BuildReports.ForJob(earlier, new string('x', 32769) + current))["status"] == "unverified", "unknown overlap");
         Ownership();
         Results();
         Diagnostics();

@@ -26,7 +26,13 @@ namespace DeepSeekHarness.Bridge
         // Compatibility declaration, not authentication. A legacy gate maps
         // accept:true to a final allow instead of continuing DSH's checks.
         public const string ReviewHeader = "x-dsh-vs-review";
-        public const string ReviewMode = "continue-v1";
+        public const string ReviewMode = "continue-v2";
+        public const string RequestHeader = "x-dsh-vs-request-id";
+
+        // Model call ids can recur. The gate generates a new random id for each HTTP attempt.
+        private readonly object _reviewLock = new object();
+        private readonly Dictionary<Guid, CancellationTokenSource> _reviews = new Dictionary<Guid, CancellationTokenSource>();
+        private readonly Dictionary<Guid, DateTime> _earlyCancels = new Dictionary<Guid, DateTime>();
 
         private readonly HttpListener _listener = new HttpListener();
         private readonly string _authToken;
@@ -138,10 +144,42 @@ namespace DeepSeekHarness.Bridge
                         return;
 
                     case "/permission":
-                        await HandlePermissionAsync(context).ConfigureAwait(false);
+                    case "/permission/check":
+                        await HandlePermissionAsync(context, path == "/permission/check").ConfigureAwait(false);
+                        return;
+
+                    case "/permission/cancel":
+                        if (context.Request.HttpMethod != "POST" ||
+                            !Guid.TryParseExact(context.Request.Headers[RequestHeader], "D", out var id) || id == Guid.Empty)
+                        {
+                            await WriteJsonAsync(context, 400, "{\"error\":\"invalid cancellation\"}").ConfigureAwait(false);
+                            return;
+                        }
+                        lock (_reviewLock)
+                        {
+                            if (_reviews.TryGetValue(id, out var source)) source.Cancel();
+                            else
+                            {
+                                // The cancel can arrive while the proposal body is still in transit.
+                                if (_earlyCancels.Count >= 256)
+                                {
+                                    foreach (var key in new List<Guid>(_earlyCancels.Keys))
+                                        if (_earlyCancels[key] < DateTime.UtcNow) _earlyCancels.Remove(key);
+                                }
+                                if (_earlyCancels.Count < 256) _earlyCancels[id] = DateTime.UtcNow.AddMinutes(2);
+                            }
+                        }
+                        await WriteJsonAsync(context, 200, "{\"cancelled\":true}").ConfigureAwait(false);
                         return;
 
                     case "/mcp":
+                        // Earlier clients can reuse the same connection in unrelated
+                        // sessions and have no workspace binding.
+                        await WriteJsonAsync(context, 409,
+                            "{\"error\":\"Update the VS gate and VSIX together and restart DSH.\"}").ConfigureAwait(false);
+                        return;
+
+                    case "/mcp/v2":
                         await HandleMcpAsync(context).ConfigureAwait(false);
                         return;
 
@@ -168,6 +206,14 @@ namespace DeepSeekHarness.Bridge
         /// </summary>
         private async Task HandleMcpAsync(HttpListenerContext context)
         {
+            // Mounted DSH clients identify their startup directory. Validate even
+            // explicit credentials, which may have been inherited by another shell.
+            var origin = context.Request.Headers["x-dsh-vs-cwd"];
+            if (string.IsNullOrWhiteSpace(origin) || !MatchesMcpOrigin(origin))
+            {
+                await WriteJsonAsync(context, 403, "{\"error\":\"VS workspace mismatch\"}").ConfigureAwait(false);
+                return;
+            }
             string body;
             using (var reader = new StreamReader(context.Request.InputStream, Encoding.UTF8))
             {
@@ -186,7 +232,26 @@ namespace DeepSeekHarness.Bridge
             await WriteJsonAsync(context, result.Status, result.Body).ConfigureAwait(false);
         }
 
-        private async Task HandlePermissionAsync(HttpListenerContext context)
+        private bool MatchesMcpOrigin(string origin)
+        {
+            try
+            {
+                var path = Uri.UnescapeDataString(origin);
+                if (!Path.IsPathRooted(path)) return false;
+                var cwd = Path.GetFullPath(path).TrimEnd('\\', '/');
+                foreach (var item in _workspaceMatcher.WorkspaceFolders)
+                {
+                    var folder = Path.GetFullPath(item).TrimEnd('\\', '/');
+                    if (cwd.Equals(folder, StringComparison.OrdinalIgnoreCase) ||
+                        cwd.StartsWith(folder + "\\", StringComparison.OrdinalIgnoreCase)) return true;
+                }
+            }
+            catch (Exception ex) when (ex is ArgumentException || ex is NotSupportedException ||
+                ex is PathTooLongException || ex is UriFormatException) { return false; }
+            return false;
+        }
+
+        private async Task HandlePermissionAsync(HttpListenerContext context, bool recheck)
         {
             string body;
             using (var reader = new StreamReader(context.Request.InputStream, Encoding.UTF8))
@@ -198,6 +263,7 @@ namespace DeepSeekHarness.Bridge
             try
             {
                 request = ParsePermissionRequest(body);
+                request.IsRecheck = recheck;
             }
             catch (Exception ex)
             {
@@ -240,21 +306,49 @@ namespace DeepSeekHarness.Bridge
                 return;
             }
 
-            PermissionDecision decision;
-            try
+            var key = context.Request.Headers[RequestHeader];
+            var id = Guid.NewGuid();
+            if (key != null && (!Guid.TryParseExact(key, "D", out id) || id == Guid.Empty))
             {
-                decision = await handler(request).ConfigureAwait(false) ?? PermissionDecision.DeclineToGate("no decision");
+                await WriteJsonAsync(context, 400, "{\"error\":\"invalid request id\"}").ConfigureAwait(false);
+                return;
             }
-            catch (Exception ex)
+            PermissionDecision decision;
+            using (var cancel = new CancellationTokenSource())
             {
-                // A crashed UI must not block the agent: decline, so DSH's own flow runs.
-                _log("permission handler threw: " + ex);
-                decision = PermissionDecision.DeclineToGate("handler failed");
+                lock (_reviewLock)
+                {
+                    if (_disposed || _reviews.ContainsKey(id) || _earlyCancels.Remove(id)) cancel.Cancel();
+                    else _reviews.Add(id, cancel);
+                }
+                request.Cancellation = cancel.Token;
+                try
+                {
+                    cancel.Token.ThrowIfCancellationRequested();
+                    decision = await handler(request).ConfigureAwait(false) ?? PermissionDecision.DeclineToGate("no decision");
+                }
+                catch (OperationCanceledException)
+                {
+                    decision = PermissionDecision.Rejected("Review cancelled.");
+                }
+                catch (Exception ex)
+                {
+                    _log("permission handler threw: " + ex);
+                    decision = PermissionDecision.DeclineToGate("handler failed");
+                }
+                finally
+                {
+                    lock (_reviewLock)
+                        if (_reviews.TryGetValue(id, out var current) && current == cancel) _reviews.Remove(id);
+                }
+                if (cancel.IsCancellationRequested) decision = PermissionDecision.Rejected("Review cancelled.");
             }
 
             // The workspace mismatch above is a deliberate hand-off. Once
             // ownership is established, a missing verdict is a failed review.
-            await WriteJsonAsync(context, decision.Ask ? 503 : 200, decision.ToJson()).ConfigureAwait(false);
+            // A successful recheck is never a review verdict.
+            var result = recheck && decision.Accept ? "{\"valid\":true}" : decision.ToJson();
+            await WriteJsonAsync(context, decision.Ask ? 503 : 200, result).ConfigureAwait(false);
         }
 
         private bool IsAuthorized(HttpListenerRequest request)
@@ -281,7 +375,7 @@ namespace DeepSeekHarness.Bridge
 
         // Look at top-level keys only. Proposed file contents are unrestricted
         // text and can themselves be strings such as "cwd" or "callId".
-        internal static PermissionRequest ParsePermissionRequest(string json)
+        internal static PermissionRequest ParsePermissionRequest(string json, bool child = false)
         {
             var fields = new Dictionary<string, string>(StringComparer.Ordinal);
             foreach (var member in JsonRpc.Members(json))
@@ -302,8 +396,30 @@ namespace DeepSeekHarness.Bridge
                     System.Globalization.CultureInfo.InvariantCulture, out pid))
                 throw new FormatException("Invalid pid.");
 
+            if (fields.TryGetValue("changes", out var array))
+            {
+                if (child || fields.ContainsKey("filePath") || string.IsNullOrWhiteSpace(Text("cwd")))
+                    throw new FormatException("Invalid review batch.");
+                var changes = new List<PermissionRequest>();
+                var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var item in JsonRpc.ArrayValues(array))
+                {
+                    var change = ParsePermissionRequest(item, true);
+                    if (changes.Count >= 64 || change.CurrentContents == null || string.IsNullOrWhiteSpace(change.FilePath) ||
+                        (change.Operation == "create" && change.CurrentContents.Length != 0) ||
+                        (change.Operation == "delete" && change.NewContents.Length != 0) ||
+                        !Path.IsPathRooted(change.FilePath) || !paths.Add(Path.GetFullPath(change.FilePath)) ||
+                        (change.Operation != "create" && change.Operation != "update" && change.Operation != "delete"))
+                        throw new FormatException("Invalid change in batch.");
+                    changes.Add(change);
+                }
+                if (changes.Count == 0) throw new FormatException("Empty review batch.");
+                return new PermissionRequest { Changes = changes, Cwd = Text("cwd"), CallId = Text("callId"),
+                    FilePath = changes[0].FilePath, Pid = pid };
+            }
             var request = new PermissionRequest
             {
+                Operation = Text("operation"),
                 FilePath = Text("filePath"),
                 CurrentContents = Text("currentContents"),
                 NewContents = Text("newContents"),
@@ -313,7 +429,7 @@ namespace DeepSeekHarness.Bridge
                 Pid = pid,
                 CallId = Text("callId")
             };
-            if (string.IsNullOrWhiteSpace(request.Cwd) || request.NewContents == null)
+            if ((!child && string.IsNullOrWhiteSpace(request.Cwd)) || request.NewContents == null)
                 throw new FormatException("Missing cwd or newContents.");
             return request;
         }
@@ -322,6 +438,8 @@ namespace DeepSeekHarness.Bridge
         {
             if (_disposed) return;
             _disposed = true;
+            lock (_reviewLock)
+                foreach (var source in _reviews.Values) source.Cancel();
 
             try { _listener.Stop(); } catch { }
             try { _listener.Close(); } catch { }

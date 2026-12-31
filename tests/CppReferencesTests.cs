@@ -118,15 +118,21 @@ internal static class CppReferencesTests
         Check((string)hit["signature"] == "Add(int, int)" &&
               (string)((Json)report["symbol"])["project"] == "Library", "overload and anchor");
         Check(((object[])report["warnings"]).Length == 0, "no warnings for known exclusions");
+        search = NewSearch();
+        search.AddScopeItemResult(new Group(new Location { Declaration = true }));
+        report = Finish(search);
+        Check(((object[])report["references"]).Length == 0 &&
+            ((object[])report["warnings"]).Any(w => ((string)w).Contains("reference index")),
+            "a native declaration-only result cannot establish that a symbol is unused");
         search = new CppReferences.Results(new SearchHit(), new[]
         {
             new SearchHit { file = File.ToLowerInvariant().Replace('\\', '/'), line = 2, column = 6 }
         });
         search.AddScopeItemResult(new Group(new Location(), new Location { Line = 2 }));
         report = Finish(search);
-        Check(((object[])report["references"]).Length == 1 && !search.Contains(File, 2, 6, 3),
+        Check(((object[])report["references"]).Length == 1 && !search.ConfirmsUsage(File, 2, 6, 3),
             "indexed declaration excluded even if the callback missed its declaration flag");
-        Check(search.Contains(File, 3, 8, 3) && !search.Contains(File, 3, 9, 3),
+        Check(search.ConfirmsUsage(File, 3, 8, 3) && !search.ConfirmsUsage(File, 3, 9, 3),
             "match a usage inside the identifier only");
         search = NewSearch();
         search.AddScopeItemResult(new Group(new Location { Resolution = Status.VCCallHierarchyItemStatus_Failed },
@@ -138,6 +144,36 @@ internal static class CppReferencesTests
         search.AddScopeItemResult(new Group(Enumerable.Range(1, 201).Select(i => new Location { Line = i }).ToArray()));
         report = Finish(search);
         Check(((object[])report["references"]).Length == 200 && (bool)report["truncated"], "result limit");
+        var pages = new SearchPages();
+        var args = new System.Collections.Generic.Dictionary<string, string>
+            { ["file"] = File, ["line"] = "1", ["column"] = "4" };
+        var query = SearchQuery.Parse(true, args, pages: pages);
+        search = new CppReferences.Results(new SearchHit { file = File }, limit: query.CollectionLimit);
+        search.AddScopeItemResult(new Group(Enumerable.Range(1, 207).Select(i => new Location { Line = i }).ToArray()));
+        search.SearchSucceeded();
+        Check(search.ConfirmsUsage(File, 208, 6, 3), "usage confirmation beyond the first page");
+        report = (Json)new JavaScriptSerializer().DeserializeObject(search.Render(Solution, null, query));
+        Check(((object[])report["references"]).Length == 200 && !(bool)report["incomplete"], "first native page");
+        args["cursor"] = (string)report["nextCursor"];
+        var next = pages.Next(SearchQuery.Parse(true, args, pages: pages));
+        report = (Json)new JavaScriptSerializer().DeserializeObject(next);
+        Check(((object[])report["references"]).Length == 7 && !(bool)report["truncated"], "remaining native references");
+        foreach (var cap in new[] { SearchReports.Limit, SearchPages.MaxRows })
+        {
+            var candidate = new CppReferences.Results(new SearchHit { file = File }, limit: cap);
+            candidate.AddScopeItemResult(new Group(Enumerable.Range(1, cap + 1)
+                .Select(i => new Location { Line = i }).ToArray()));
+            candidate.SearchSucceeded();
+            Check(candidate.ConfirmsUsage(File, cap + 1, 6, 3), "last retained usage at cap " + cap);
+            var other = NewSearch();
+            other.AddScopeItemResult(new Group(new Location { Line = cap + 1 }));
+            other.SearchSucceeded();
+            Check(other.ConfirmsUsage(File, cap + 2, 6, 3), "another overload confirms the same usage");
+            bool uncertain = false;
+            try { candidate.ConfirmsUsage(File, cap + 2, 6, 3); }
+            catch (InvalidOperationException ex) { uncertain = ex.Message.Contains("find_symbols"); }
+            Check(uncertain, "a truncated miss cannot establish a unique overload at cap " + cap);
+        }
         search = NewSearch();
         search.AddScopeItemResult(new Group(Enumerable.Repeat(new Location(), 201)
             .Concat(new[] { new Location { Line = 2 } }).ToArray()));

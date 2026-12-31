@@ -81,10 +81,35 @@ namespace DeepSeekHarness.Bridge
             {
                 var key = member.Key;
                 var raw = member.Value;
-                var type = ReadString(ReadRawMember(properties, key), "type");
+                var field = ReadRawMember(properties, key);
+                var type = ReadString(field, "type");
                 var quoted = raw[0] == '"';
                 if (type == "string" && !quoted)
                     throw new ArgumentException(key + " must be a string.");
+                if (type == "array")
+                {
+                    if (quoted || raw[0] != '[') throw new ArgumentException(key + " must be an array.");
+                    var item = ReadRawMember(field, "items");
+                    var itemType = ReadString(item, "type");
+                    int count = 0;
+                    foreach (var value in ArrayValues(raw))
+                    {
+                        if (++count > 128) throw new ArgumentException(key + " has too many items.");
+                        if (itemType == "string" && value[0] != '"')
+                            throw new ArgumentException(key + " requires string entries.");
+                        if (itemType == "object")
+                        {
+                            if (value[0] != '{') throw new ArgumentException(key + " requires object entries.");
+                            // Keep array elements as JSON for the tool, after checking
+                            // duplicate fields and types before any decoder can coerce them.
+                            var members = ReadArguments(value, item);
+                            var allowed = ReadRawMember(item, "properties");
+                            foreach (var memberKey in members.Keys)
+                                if (ReadRawMember(allowed, memberKey) == null)
+                                    throw new ArgumentException(key + " contains an unknown field.");
+                        }
+                    }
+                }
                 if (type == "integer" && !long.TryParse(raw, System.Globalization.NumberStyles.AllowLeadingSign,
                     System.Globalization.CultureInfo.InvariantCulture, out _))
                     throw new ArgumentException(key + " must be an integer.");
@@ -95,6 +120,26 @@ namespace DeepSeekHarness.Bridge
         }
 
         /// <summary>Returns the index just past the value starting at <paramref name="start"/>.</summary>
+        internal static IEnumerable<string> ArrayValues(string json)
+        {
+            if (json.Length < 2 || json[0] != '[' || json[json.Length - 1] != ']')
+                throw new FormatException("Expected an array.");
+            int i = 1;
+            while (i < json.Length - 1)
+            {
+                while (i < json.Length && char.IsWhiteSpace(json[i])) i++;
+                var end = ScanValue(json, i);
+                if (end <= i || end >= json.Length) throw new FormatException("Invalid array value.");
+                yield return json.Substring(i, end - i);
+                i = end;
+                while (i < json.Length && char.IsWhiteSpace(json[i])) i++;
+                if (i == json.Length - 1) yield break;
+                if (json[i++] != ',') throw new FormatException("Invalid array separator.");
+                while (i < json.Length && char.IsWhiteSpace(json[i])) i++;
+                if (i >= json.Length - 1) throw new FormatException("Invalid array separator.");
+            }
+        }
+
         private static int ScanValue(string json, int start)
         {
             if (start < 0 || start >= json.Length) return -1;

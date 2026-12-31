@@ -1,4 +1,7 @@
 using System;
+using System.Collections.Generic;
+using System.Threading;
+using DeepSeekHarness.Bridge;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -27,8 +30,10 @@ namespace DeepSeekHarness.VS
         private readonly TextBox _reason;
         private bool _answered;
 
-        private DecisionDialog(string filePath)
+        private DecisionDialog(IReadOnlyList<PermissionRequest> changes, Action<int> open)
         {
+            var filePath = changes[0].FilePath;
+            bool batch = changes.Count > 1;
             Title = "DeepSeek Harness — review change";
             Width = 520;
             SizeToContent = SizeToContent.Height;
@@ -41,21 +46,44 @@ namespace DeepSeekHarness.VS
 
             panel.Children.Add(new TextBlock
             {
-                Text = System.IO.Path.GetFileName(filePath),
+                Text = batch ? $"Review all {changes.Count} files before accepting this patch" :
+                    (changes[0].Operation + " " + filePath).TrimStart(),
                 FontWeight = FontWeights.SemiBold,
                 TextTrimming = TextTrimming.CharacterEllipsis,
-                ToolTip = filePath
+                ToolTip = batch ? null : filePath
             });
 
             panel.Children.Add(new TextBlock
             {
-                Text = "Review the proposed change on the right. Accept lets DSH continue its permission checks. " +
-                       "Reject blocks this change and sends your optional explanation to the model.",
+                Text = (batch ? "Select each file to compare it. The decision covers the entire patch. " : "") +
+                       "Accept continues DSH permission checks. Reject blocks the change.",
                 TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(0, 6, 0, 12),
                 Foreground = Brushes.DimGray
             });
 
+            var accept = new Button { Content = batch ? "Accept all" : "Accept", MinWidth = 90, IsEnabled = !batch };
+            if (batch)
+            {
+                var list = new ListBox { MaxHeight = 190, Margin = new Thickness(0, 0, 0, 12) };
+                foreach (var change in changes) list.Items.Add(change.Operation + "   " + change.FilePath);
+                var seen = new HashSet<int> { 0 };
+                list.SelectedIndex = 0;
+                list.SelectionChanged += (_, __) =>
+                {
+                    int index = list.SelectedIndex;
+                    if (index < 0 || _answered) return;
+                    try { open(index); }
+                    catch (Exception ex)
+                    {
+                        Answer(DiffOutcome.Reject("Unable to review the complete patch: " + ex.Message));
+                        return;
+                    }
+                    seen.Add(index);
+                    accept.IsEnabled = seen.Count == changes.Count;
+                };
+                panel.Children.Add(list);
+            }
             panel.Children.Add(new TextBlock { Text = "Reason (optional, sent to the model on Reject):" });
 
             _reason = new TextBox
@@ -77,7 +105,6 @@ namespace DeepSeekHarness.VS
             var reject = new Button { Content = "Reject", MinWidth = 90, Margin = new Thickness(0, 0, 8, 0), IsCancel = true };
             reject.Click += (_, __) => Answer(DiffOutcome.Reject(_reason.Text));
 
-            var accept = new Button { Content = "Accept", MinWidth = 90, IsDefault = true };
             accept.Click += (_, __) => Answer(DiffOutcome.Accept());
 
             buttons.Children.Add(reject);
@@ -92,16 +119,22 @@ namespace DeepSeekHarness.VS
         }
 
         /// <summary>Shows the prompt and resolves once the user answers or dismisses it.</summary>
-        public static Task<DiffOutcome> ShowAsync(string filePath)
+        public static async Task<DiffOutcome> ShowAsync(IReadOnlyList<PermissionRequest> changes, Action<int> open,
+            CancellationToken token)
         {
-            var dialog = new DecisionDialog(filePath);
+            token.ThrowIfCancellationRequested();
+            var dialog = new DecisionDialog(changes, open);
 
             // No owner: Visual Studio's main window may not be a WPF window, and an
             // unowned window still surfaces correctly in the taskbar.
             dialog.Show();
             dialog.Activate();
 
-            return dialog._completion.Task;
+            using (token.Register(() => dialog.Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (!dialog._answered) dialog.Answer(DiffOutcome.Reject("Review cancelled."));
+            }))))
+                return await dialog._completion.Task;
         }
 
         private void Answer(DiffOutcome outcome)

@@ -57,7 +57,7 @@ namespace DeepSeekHarness.VS
 
         // The solution's hierarchy enumerator is flat, including projects nested
         // under solution folders. Never recurse through individual source files.
-        private static IEnumerable<ProjectInfo> Projects(IVsSolution solution, List<string> warnings)
+        internal static IEnumerable<IVsHierarchy> LoadedHierarchies(IVsSolution solution)
         {
             ThreadHelper.ThrowIfNotOnUIThread();
             var type = Guid.Empty;
@@ -68,7 +68,15 @@ namespace DeepSeekHarness.VS
             {
                 ErrorHandler.ThrowOnFailure(projects.Next(1, row, out var count));
                 if (count == 0) yield break;
-                var hierarchy = row[0];
+                yield return row[0];
+            }
+        }
+
+        private static IEnumerable<ProjectInfo> Projects(IVsSolution solution, List<string> warnings)
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            foreach (var hierarchy in LoadedHierarchies(solution))
+            {
                 var info = new ProjectInfo();
                 if (solution.GetUniqueNameOfProject(hierarchy, out var unique) >= 0) info.uniqueName = unique;
                 // VS adds a virtual project for loose editor documents, even

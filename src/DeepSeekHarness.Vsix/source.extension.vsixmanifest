@@ -2,13 +2,13 @@
 <PackageManifest Version="2.0.0" xmlns="http://schemas.microsoft.com/developer/vsx-schema/2011"
                 xmlns:d="http://schemas.microsoft.com/developer/vsx-schema-design/2011">
   <Metadata>
-    <Identity Id="DeepSeekHarness.VisualStudio" Version="0.3.0" Language="en-US" Publisher="VSworder" />
+    <Identity Id="DeepSeekHarness.VisualStudio" Version="0.6.0" Language="en-US" Publisher="VSworder" />
     <DisplayName>DeepSeek Harness for Visual Studio</DisplayName>
     <!-- The schema caps this element at 1000 characters after entity decoding, and the cap
          is on the parsed value, not on the XML. Keep it tight. -->
     <Description xml:space="preserve">Review supported DeepSeek Harness edits in Visual Studio's native diff window before DSH changes the target file. This unofficial community extension is independent of DeepSeek.
 
-Start DSH Web from the Tools menu or connect a new DSH session from your terminal. Find C#, Visual Basic and C++ declarations and references, inspect diagnostics and read output. The extension's build and test tools ask for confirmation in Visual Studio before each run. Tests can use dotnet or Test Explorer. Reject a change with feedback for the agent. Shell writes are not shown as diffs.
+Start DSH Web from the Tools menu or connect a new DSH session from your terminal. Find C#, Visual Basic and C++ declarations and references, compare diagnostics and read output. Preview Roslyn renames and supported code fixes without applying changes. Run a project, one test method or failed dotnet tests. The extension's build and test tools ask for confirmation in Visual Studio before each run. Tests can use dotnet or Test Explorer. Reject a change with feedback for the agent. Shell writes are not shown as diffs.
 
 Requires a local DeepSeek Harness installation. The optional TUI launcher is separate. The extension leaves your DSH profile unchanged.
 

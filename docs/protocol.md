@@ -7,8 +7,8 @@ All routes require `x-dsh-vs-authorization: <token>`, including `/health`.
 
 ## Discovery
 
-The VSIX extracts the plugin under `%LOCALAPPDATA%\DeepSeekHarness\dsh-plugin\`.
-The generated `vs-bridge\dsh-patch.yml` mounts the `index.js` **file** by URL. A
+The VSIX extracts the plugin under `%LOCALAPPDATA%\DeepSeekHarness\vs-bridge\gates\0.6.0\`.
+The adjacent `dsh-patch.yml` mounts the `index.js` **file** by URL. A
 directory URL fails module loading. The plugin mounts the MCP client through DSH's
 loader. The patch leaves approval and sandbox settings unchanged. A manual
 `--patch` mounts the plugin at DSH startup. Restart DSH after an upgrade.
@@ -26,7 +26,7 @@ Copies of the current gate share one MCP client per DSH root and identify
 duplicate listeners by the DSH execution object. Restart both
 Visual Studio and DSH after removing or updating an older copy.
 
-- **VS menu launch.** The per-instance `start-<pid>.cmd` sets `DSH_VS_BRIDGE_PORT`
+- **VS menu launch.** A fresh `start-<pid>-<id>.cmd` per solution sets `DSH_VS_BRIDGE_PORT`
   and `DSH_VS_BRIDGE_TOKEN`. With a valid pair the plugin contacts only this bridge.
   DSH Web and the optional TUI use the same patch and bridge.
 - **Discovery by lock file.** Without that pair, a manual patch or standalone plugin
@@ -35,25 +35,29 @@ Visual Studio and DSH after removing or updating an older copy.
   on startup. The plugin accepts UTF-8 with or without a BOM and uses the actual
   review request to test availability.
 
-For review, the plugin ranks locks against `exec.agent.session.header.cwd`, falling
-back to the process directory when no session directory is available. Exact matches
-rank first, followed by a containing workspace, a workspace inside the session directory,
-then unrelated workspaces. Ties retain discovery order. A failed request can move to
-the next candidate. A valid response ends the search.
+Discovery requires a unique highest score. An exact match outranks a containing
+workspace. A session in a parent of a solution cannot identify that solution.
+When several instances tie or only child workspaces match, the gate refuses
+review and skips automatic MCP binding. Launch from the intended VS instance.
+The gate sends file contents only to the selected instance. No matching lock
+before the initial binding leaves ordinary DSH policy in effect. After binding,
+a disappeared or changed candidate in the same directory requires a reconnect. Review uses DSH's current working directory,
+then the session header or process directory if the host has no current directory.
 
 ## POST /permission
 
 The plugin sends UTF-8 JSON with `Content-Type: application/json; charset=utf-8`.
-It reconstructs supported `write`, `edit` and `str_replace_editor` mutations.
+It reconstructs supported `write`, `edit`, `str_replace_editor` and `apply_patch` mutations.
 Reads and shell commands never use this endpoint.
 
-Starting in 0.3.0, the plugin also sends `x-dsh-vs-review: continue-v1`.
+In 0.6.0 the plugin sends `x-dsh-vs-review: continue-v2` for both single and batch requests.
+The previous `continue-v1` header is insufficient.
 This declares that accepting a diff continues to downstream DSH checks.
 This compatibility signal is independent of authentication. A valid in-workspace
 request without this value receives HTTP 200 with `accept: false` and a migration
 message before a diff opens. The explicit rejection lets older plugins stop
 the edit instead of treating it as an unreachable bridge. This requirement
-applies only to `/permission`. It leaves `/mcp` and `/health` unchanged.
+applies only to `/permission`. It leaves `/mcp/v2` and `/health` unchanged.
 
 | Field | Meaning |
 | --- | --- |
@@ -64,9 +68,43 @@ applies only to `/permission`. It leaves `/mcp` and `/health` unchanged.
 | `toolName` | DSH tool name supplied for context |
 | `callId` | Optional DSH call identifier. Each request gets an independent decision, even if two sessions use the same ID |
 
+The plugin sends `operation` (`create`, `update` or `delete`). For `apply_patch`
+the body contains `cwd`, `toolName`, `callId` and `changes`, an array of 1–64
+unique paths. Each item contains `filePath`, `operation`, `currentContents` and
+`newContents`. New files have empty current text. Deletions have empty proposed
+text. Moves use a deletion and a creation. The gate asks the installed DSH
+parser to match the hunks. It rejects unsupported targets, paths outside the
+session directory and ambiguous repeated paths in explicitly bridged sessions.
+
+VS checks every disk preimage and running document before displaying the
+first comparison and again after acceptance. Unsaved changes or a changed
+preimage reject the entire request. The decision covers all files.
+When DSH reaches `tools/execute`, the plugin verifies the workspace and
+arguments again. It sends the same proposal to the same authenticated
+bridge at `POST /permission/check`. Only `{"valid":true}` passes this
+non-interactive check. If the host is gone or a file changed while DSH
+was waiting for approval, the tool body does not start.
+
+`write` and `edit` use the host filesystem's `resolve` and `processPath`. This
+preserves the host's interpretation of `~`. If the gate cannot verify home
+expansion it rejects that shorthand. Patches do not support home shorthand.
+For a reviewed call the gate also checks resolved targets at `fs/write-intent`,
+`fs/edit-intent` and `fs/delete-intent` after downstream intent handlers. This
+covers sandbox prompts inside the built-in tools. The first batch intent and
+start of commit check the whole proposal. Later checks cover the operation
+still pending. DSH controls actual writes. There is no transaction or rollback,
+and a change after the last check can still race a write.
+
+For each attempt the plugin sends a fresh UUID in `x-dsh-vs-request-id`.
+On abort or timeout it sends an authenticated `POST /permission/cancel` with
+the same header and no file contents. This can withdraw a queued request or
+close the current comparison. A cancellation racing the original POST can
+arrive first. The server keeps a bounded set of recent cancellation IDs.
+Cancellation cannot undo work already dispatched by DSH.
+
 The bridge accepts the session directory when it matches a workspace, contains it or
 is inside it. This comparison is case-insensitive and respects directory boundaries.
-It routes requests by `cwd` and does not constrain `filePath`. See
+The bridge routes requests by `cwd` and does not constrain `filePath`. Lock discovery applies the stricter selection rules above. See
 [Security](../SECURITY.md) for file access and temporary copies.
 
 ### HTTP 200 verdicts
@@ -91,19 +129,31 @@ the request without prompting.
 | 503 | Missing review handler or unavailable diff UI |
 | 500 | Internal bridge error |
 
-The plugin treats any non-200 status, malformed JSON, invalid verdict, connection
-failure or 24-hour review timeout as a failed request. If no candidate succeeds,
-it logs a warning. For an explicit bridge it requests DSH approval when downstream
-checks return `allow`, preserving an existing `ask`, `deny` or `cancel`. With lock-only
-discovery it defers to normal DSH policy. An aborted review returns `cancel`.
+The plugin logs failed requests, including non-200 responses, invalid verdicts,
+connection failures and the 24-hour timeout. With an explicit bridge, it requests
+DSH approval if the remaining checks would allow the call. It preserves `ask`,
+`deny` and `cancel`. After unique discovery it requests DSH approval for a failed review request,
+an unreadable file or an `apply_patch` preview failure. Aborted reviews return `cancel`.
+Once a bridge is selected, an unmatched or ambiguous replacement or an
+out-of-range insertion is denied before downstream approval. Read the current
+text and retry. A later filesystem change cannot authorize an unreviewed edit.
 
-## POST /mcp
+## POST /mcp/v2
 
 The plugin registers the `vs` server with `@deepseek-ai/dsh-mcp-client` over Streamable
-HTTP. The client chooses a bridge at mount time using the explicit pair or a lock ranked
-against the process directory. If no candidate exists, it retries discovery every ten
-seconds for up to ten minutes. A mounted client stays bound to its chosen endpoint.
-With multiple VS instances, verify the connection with `mcp__vs__get_environment`.
+HTTP. The client uses the explicit pair or discovers a unique match for the
+process startup directory. Without a match it retries every ten seconds for up
+to ten minutes. Send the percent-encoded absolute startup directory in
+`x-dsh-vs-cwd`. The bridge requires that directory to equal the solution root
+or lie below it. A missing or mismatched header returns HTTP 403. The former
+`/mcp` route returns HTTP 409 to authenticated clients. The new client never
+falls back to that route on older servers.
+
+At pre-execution and dispatch the plugin checks the current session directory,
+selected port and token against the original MCP binding. In that directory
+file reviews must use the same instance. Closing the solution revokes its bridge and jobs.
+Opening another solution creates new credentials, even in the same VS process.
+Restart DSH from the new solution and verify `mcp__vs__get_environment`.
 
 The endpoint accepts one JSON-RPC object per POST. It advertises protocol revision
 `2025-06-18`, returns JSON responses and acknowledges recognized notifications with
@@ -118,6 +168,145 @@ Check for a JSON-RPC `error` first. For a tool result with `result.isError` set 
 as JSON only for successful calls. A successful call can still report warnings
 or a failed job.
 
+### Read-only tools added since 0.3.0
+
+| Tool | Request and result |
+| --- | --- |
+| `get_symbol_info` | `file`, `line`, `column` at a declaration or use. Returns signature and definition locations, with type and documentation when available. |
+| `find_implementations` | Same position. C# and VB report implementations, overrides and derived types. C++ supports derived classes and structs. |
+| `get_call_hierarchy` | Same position at a method or call. Reports one level of callers and callees with source locations. Indirect calls can be missing. |
+| `get_code_actions` | Pass `file`, `line` and `column` in the active document. Lists titles, VS preview availability and optional `actionId` values. Rejects C++ files registered in multiple loaded projects. Scans up to 200 actions. Check provider warnings. |
+| `preview_changes` | Read-only C# or VB text changes. Supply a position and `newName` for a rename or pass only an `actionId`. |
+| `get_document_text` | Read a source `file` around a `line`, or page through an open buffer including unsaved edits. For any nonzero `offset`, supply the opaque integer `version` from the first page. Changing the file, project or snapshot, or reopening the document, requires a fresh read. |
+| `preview_compile` | Pass `edits` for C# or VB. Compare compiler diagnostics in memory for the changed projects and loaded dependents. |
+| `find_related_tests` | Pass `file`, `line`, `column` on a C# or VB method. Returns candidate test methods and their static call paths. |
+| `get_source_origin` | Specify `project`, `file` or both. Check `origin` and `evidence` for each candidate before deciding where to make a change. |
+| `get_nuget_dependencies` | Specify `project` and optionally an exact `target` key from `availableTargets`. Reads resolved versions, constraints and possible conflicts by target. |
+| `get_cpp_compile_context` | C++ project `file`. Active configuration, toolset, language standard, include paths and filtered macros. Headers can use project defaults. |
+| `get_cpp_includes` | C++ project `file` and optional `project`. Direct includes, direct includers and downstream files in the selected configuration. |
+| `get_project_dependencies` | `{}` for solution edges, `project` for one project's dependents or `file` or `files` for document owners and their dependents. |
+| `list_tests` | Up to 200 cached tests. Optional `name` substring or retained `jobId` from a completed dotnet run. Assertion messages and stacks are excluded. |
+| `get_test_failures` | Same arguments. Up to 20 failures, including available messages and stacks. |
+
+Test queries without a job ID use the current Test Explorer cache, which can
+include earlier runs. They never initiate discovery, build or execute tests.
+Only a dotnet job ID selects that job's TRX results. Check `source`, `warnings`
+and `truncated` before treating the results as complete.
+
+### Inspect a diagnostic and try a fix
+
+Pass `{"file":"src/Model.cs","line":42,"contextLines":3}` to `get_document_text`.
+Lines are 1-based. The context on each side defaults to 3 and ranges from 0
+to 100. Omit `offset` and `version`. This reads the editor snapshot when open.
+For a closed file, VS must confirm project ownership and the file must be
+under the solution directory on a fixed local drive. Disk reads reject
+reparse points and files over 4 MiB. They require UTF-8 or a recognized BOM.
+
+For example, send this to `preview_compile` before requesting a reviewed edit.
+
+```json
+{"edits":[{"file":"src/Model.cs","oldText":"return count.ToStr();","newText":"return count.ToString();"}]}
+```
+
+Provide 1–128 non-overlapping replacements in at most 16 files and 65,536
+combined UTF-16 units of old and new text. All edits refer to the original
+snapshot. Supply a zero-based UTF-16 `offset` for repeated text. Insertion
+requires both `offset` and `originalSha256` of the original UTF-8 text without
+a BOM. Check `complete`, `skippedProjects`, `warnings` and `truncated`.
+Matching uses positions and messages. A large rewrite can report a moved
+error as both added and resolved. Roslyn can populate its original compilation
+cache. The preview reuses baseline generated code and does not send proposed
+edits to generators. Verify generator effects, analyzers, signing and build
+targets separately with an approved build.
+
+`find_related_tests` follows at most three static calls to candidate xUnit,
+NUnit and MSTest methods. Dynamic dispatch and reflection can hide calls.
+Compare optional `runTests` arguments with test discovery. This query neither
+executes tests nor establishes coverage.
+
+`get_source_origin` inspects cached Roslyn generator outputs, file names
+and source headers. A name alone is a hint. Project scans examine up to 500
+documents and report up to 200 candidates. Missing cache data and inspection
+limits can hide results. `get_nuget_dependencies` uses the last local
+`obj/project.assets.json` (up to 8 MiB). It skips restore and network access.
+Inspect `conflicts`, `restoreIssues`, `warnings` and `truncated`. The snapshot
+can be stale or missing, and separate target frameworks may resolve different
+versions legitimately.
+
+### Check the impact of editing a file
+
+Call `get_project_dependencies` with `{"file":"src/Model.cs"}`. VS must confirm
+the file belongs to at least one inspected project. Absolute paths also work
+for linked documents. Omit `project` when specifying a file. The compact file
+result lists all confirmed `owningProjects` and their downstream
+`affectedProjects` separately. Both lists contain project unique names. A
+project that also owns the file appears only in the first list.
+
+For a batch, use `{"files":["src/Model.cs","src/Parser.cs"]}` with 1–32
+distinct documents. Each file must have a confirmed owner. The response
+groups owners per file, deduplicates affected projects and returns dependency
+edges and `suggestedBuilds`. Only `build_solution` starts a build after review.
+
+File and project queries include `impact` steps. Starting at a downstream
+`uniqueName`, follow `via` back to a root with `depth: 0` to see one shortest
+path. These are candidates for verification. The VS build graph includes
+explicit ordering constraints and can miss runtime usage, packages and
+unloaded projects. Affected projects need not all recompile. Check `warnings`
+and `truncated`. The scan covers up to 200 loaded projects and 2,000 edges.
+
+For a C++ header, call `get_cpp_includes` once for each owning project.
+Use `{"file":"Shared.h","project":"Native.vcxproj"}` to disambiguate.
+`includes` lists direct directives and `includedBy` lists direct includers.
+Each `line` belongs to the file containing the directive. Only resolved
+project edges contribute to `affectedFiles`, which includes direct and
+transitive includers with one shortest `via` path per file. Inspect
+`resolution`, `unresolved`, `outsideScan`, `dirtyFiles`, `warnings` and
+`truncated`. Results use the active Visual C++ browsing index. Unsaved edits,
+macros, forced includes and conditional compilation can differ from a build.
+The scan limits are 512 project items, 4,096 directives and 200 rows per list.
+
+### Preview changes without editing
+
+Use `{"file":"Model.cs","line":3,"column":20,"newName":"Increment"}` on a
+source identifier. Add `project` for a linked file. Use 1-based lines and UTF-16
+columns. Supply a plain identifier valid in the declaration language. Rename
+does not request changes to comments, strings, filenames or other overloads.
+It checks Roslyn conflict annotations and new compiler errors in changed
+projects. This cannot detect every change in meaning and does not replace a build.
+
+For a suggestion, pass `{"actionId":"<id>"}` alone. `hasPreview` describes VS's
+own UI capabilities. Only supported built-in Roslyn actions receive an ID.
+The bridge keeps up to 64 recent actions for at most two minutes per solution
+bridge. Repeat the lookup after an edit, a project change or expiry. A preview
+must yield one Roslyn changes operation containing supported source text edits.
+Interactive actions, additional files, file creation, moves and project changes
+are unsupported. C++ suggestions still provide titles only.
+
+The response contains `previewOnly`, `kind`, `title`, `fileCount`, `editCount`
+and `files`. For each file compare `originalSha256` with the SHA-256 of the
+original text encoded as UTF-8 without a BOM, preserving line endings. The
+snapshot can include unsaved changes. Each edit has 1-based `line` and `column`,
+zero-based UTF-16 `offset`, UTF-16 `length`, `oldText` and `newText`. Offsets are
+relative to the original. Reconstruct from the end toward the beginning.
+A mismatch requires a fresh read. The tool never applies edits or approves a write.
+Submit edits through DSH's usual review flow. Previews reject plans exceeding
+32 files, 256 edits, 65,536 changed UTF-16 units or 2 Mi UTF-16 units per document.
+
+### Compare visible diagnostics
+
+Call `get_errors` with an optional `file`. Keep the returned `snapshotId`, then
+pass it as `since` with the same file scope. The bridge retains up to 16 complete
+views. A successful comparison returns a fresh ID, `diagnostics: null` and
+`delta` with `status: "compared"`, `added`, `resolved` and the `unchanged` count.
+Rows match on normalized path, location, severity, code, message and project.
+Duplicate rows count separately. A moved row may appear as removed and added.
+Resolved means absent from this view. Check active filters and allow time for VS
+to refresh before interpreting changes.
+
+A detected filter change or incomplete current view yields `status: "unavailable"`
+with the reason and the current rows. Incomplete or oversized views have no
+snapshot ID. Unknown or expired IDs and mismatched file scopes return errors.
+
 ### Editor queries in 0.3.0
 
 These three tools take `{}` and now return JSON text on success. Clients that previously split
@@ -126,7 +315,7 @@ include `warnings` (an array) and `truncated` (a boolean).
 
 | Tool | Result fields |
 | --- | --- |
-| `get_environment` | `ide`, `pid`, `solution`, `folder` and `workspaceFolders`. An unavailable solution or directory is `null`. The workspace list contains up to 200 distinct paths. |
+| `get_environment` | `ide`, `pid`, `solution`, `folder` and `workspaceFolders`. An unavailable field may be `null`. Closing the solution or workspace revokes the bridge, so reconnect after opening another one. The workspace list contains up to 200 distinct paths. |
 | `get_open_files` | `activeFile` and up to 200 distinct `files` entries with `file` and `active`. A known active file appears first. The active path can be `null`. |
 | `get_current_selection` | `kind` (`selection`, `caret` or `unavailable`), `file`, `line`, `column`, `endLine`, `endColumn`, `text` and `maxChars`. Missing paths, coordinates or text can be `null`. |
 
@@ -158,11 +347,13 @@ Managed queries use the current Roslyn snapshot. The C++ target is a loaded
 `.vcxproj` in VS 2026 with the **Desktop development with C++** workload.
 Declarations and outlines use the Visual C++ index, which can lag edits and
 configuration changes. C++ references use the native call hierarchy and omit
-declarations and unconfirmed matches. A missing C++ service produces a tool
+declarations and unconfirmed matches. After an edit is discarded, a declaration
+can reappear before its references do. An empty native result includes a warning.
+Recheck the index before removing a symbol. A missing C++ service produces a tool
 error. A busy or unavailable index may require retrying after indexing.
 
 Use a C++ identifier composed of letters, digits or underscores. The index
-query inspects up to 200 entries before filtering by declaration kind and
+query inspects up to 4,096 entries for paged searches before filtering by declaration kind and
 project. Reference searches require a complete set of indexed declarations
 for that name. Starting from a usage checks at most eight candidates, accepting
 only a single native search that confirms the requested position. Start from
@@ -174,6 +365,14 @@ The native adapter depends on version-specific VS interfaces.
 returns `symbol` and `references`. Each list contains at most 200 rows. Check
 `warnings` and `truncated`, even when the result is empty. Source operations
 request cancellation after 30 seconds.
+
+`find_symbols` and `find_references` accept `pageSize` from 1 to 200
+(default 200). Repeat the original arguments including page size and set
+`cursor` to `nextCursor` until it is null. A page belongs to an earlier
+snapshot. Restart from page one after editing or if the cursor expires.
+The bridge retains at most eight paged snapshots for two minutes each.
+`snapshotCount` counts retained matches, up to 4,096. `truncated` also
+covers pending pages. `incomplete` signals a limit even after the last page.
 
 ### Build and test jobs
 
@@ -196,6 +395,23 @@ request cancellation after 30 seconds.
    of the same active bridge build. Check `result.mayStillBeRunning` if completion
    could not be confirmed.
 
+For a project build, pass `{"project":"Consumer.csproj"}` to `build_solution`.
+Use a project unique name from `get_project_dependencies` or an unambiguous
+loaded project name. Omitting it requests the entire solution. VS may also
+build prerequisites of the target. Downstream dependents need separate requests.
+Check the target, configuration and VS dependencies in the prompt. They are
+verified again after approval. Missing or ambiguous targets, a changed scope
+or an incomplete dependency scan fail the request. The bound is 200 projects
+and 2,000 dependency edges. There is no automatic retry on the whole solution.
+
+For targeted builds, compare `project`, `projectPath`, `projectConfiguration`
+and `dependencies` against `observedProjects` from VS events. A successful
+targeted job requires a matching completion event (`projectObserved`), a
+successful build and no unverified or out-of-scope events. VS can skip an
+up-to-date project. When no matching completion is reported, the job fails
+with a warning. Check the build output before retrying. These observations
+do not constrain the commands that project targets can execute.
+
 The VS confirmation applies only to jobs launched through `build_solution` and
 `run_tests`. Shell commands remain subject to DSH's permissions. No VS job
 prompt is added to manual runs or shell commands.
@@ -208,11 +424,38 @@ ID can read or cancel that job. Closing the instance drops the history.
 The native build result comes from VS build events. Its optional `errorList` reflects
 current filters. The optional `outputDiagnostics` parses common English and Chinese
 error lines from the Build pane. Both sources may be incomplete or stale.
+`result.jobDiagnostics` compares bounded Build pane samples taken during
+an observed job, including successful builds. Prefer these messages when
+explaining a particular job. A replaced pane omits repeated lines. A late
+initial sample can lose early output. Unavailable, unchanged or unverifiable
+samples yield no attributed diagnostics. This includes tails over 32,768
+characters. Delayed or concurrent output can still affect attribution.
+Use the VS completion events for the outcome.
 `get_output_window` reads only the tail of an existing Build or Test pane. It can
 span several runs. Look at `run_tests` with `runner: "dotnet"` for the CLI output,
 TRX counts and up to 20 failures. The CLI runs `dotnet test --no-restore` with
 the SDK's default test configuration. Restore projects beforehand. A passing run
 requires usable reports and at least one executed test.
+
+### Targeted dotnet tests
+
+- Pass `project` using a loaded .NET project name or unique name. VS resolves
+  it to a saved csproj, fsproj or vbproj before and after approval.
+- Optionally pass `fullyQualifiedName`, a plain dotted method name from a test
+  report, up to 512 characters. Arbitrary VSTest filters are not accepted.
+  Without a project, matching methods across the solution can run.
+- Alternatively, pass `failedJobId` for a retained dotnet job in this solution
+  with 1–20 fully identified failures. The bridge reuses its original project
+  scope. Omit both explicit selectors. Incomplete or ambiguous failure records
+  require a new explicit selection.
+- Every launch needs confirmation. A matching method can run multiple data rows
+  or target frameworks. An adapter can ignore a filter. Compare the observed
+  TRX rows with `result.selection.methods` and inspect `warnings`. Unmet or
+  unexpected method selections fail validation after execution.
+- Per-job queries expose `exitCode` and optional `fullyQualifiedName` on retained
+  test rows. A filtered empty result does not prove success. Inspect `get_job`,
+  especially if results are truncated or some projects failed before running.
+  Test Explorer rejects all three selectors.
 
 ### Test Explorer jobs
 

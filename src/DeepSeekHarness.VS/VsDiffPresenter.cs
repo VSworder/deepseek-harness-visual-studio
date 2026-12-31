@@ -1,5 +1,7 @@
 using System;
-using System.Runtime.InteropServices;
+using System.Collections.Generic;
+using System.Threading;
+using DeepSeekHarness.Bridge;
 using System.Threading.Tasks;
 using Microsoft.VisualStudio.Shell.Interop;
 
@@ -27,95 +29,88 @@ namespace DeepSeekHarness.VS
             _log = log ?? (_ => { });
         }
 
-        public async Task<DiffOutcome> PresentAsync(string filePath, string currentContents, string newContents)
+        public Task<DiffOutcome> PresentAsync(string filePath, string currentContents, string newContents) =>
+            PresentAsync(new[] { new PermissionRequest { FilePath = filePath, CurrentContents = currentContents,
+                NewContents = newContents } }, CancellationToken.None);
+
+        // Revalidate the entire batch before showing the first diff and again after
+        // confirmation. The DSH executor owns the final sandbox and version checks.
+        private string CheckBuffers(IReadOnlyList<PermissionRequest> changes)
         {
-            if (string.IsNullOrEmpty(filePath))
-                return DiffOutcome.CouldNotPresent("no file path");
+            Microsoft.VisualStudio.Shell.ThreadHelper.ThrowIfNotOnUIThread();
+            var table = _serviceProvider.GetService(typeof(SVsRunningDocumentTable)) as IVsRunningDocumentTable4;
+            if (table == null) return "Cannot verify the editor buffers. Review blocked.";
+            foreach (var change in changes)
+            {
+                if (!table.IsMonikerValid(change.FilePath)) continue;
+                var cookie = table.GetDocumentCookie(change.FilePath);
+                if (cookie == 0 || (table.GetDocumentFlags(cookie) & (uint)_VSRDTFLAGS4.RDT_PendingInitialization) != 0)
+                    return "The document is still opening. Retry after it loads: " + change.FilePath;
+                if (table.IsDocumentDirty(cookie))
+                    return "Unsaved changes in Visual Studio: " + change.FilePath + ". Save or revert them and retry.";
+            }
+            return null;
+        }
 
-            var differenceService = _serviceProvider.GetService(typeof(SVsDifferenceService)) as IVsDifferenceService;
-            if (differenceService == null)
-                return DiffOutcome.CouldNotPresent("IVsDifferenceService is unavailable");
-
-            // The diff needs both sides on disk. For a file that does not exist yet, stage an
-            // empty stand-in instead of creating the real file: an earlier version wrote the
-            // target (and its parent directories) before asking anything, so rejecting a
-            // proposed new file still left a zero-byte file and a new directory tree in the
-            // user's repository. VS never creates a file just because a diff names it, so the
-            // moniker does not have to exist on disk.
-            // The left side is a file too, so the current content is staged rather than naming
-            // the real path. That matters twice over: the plugin's read is what the edit was
-            // computed against, so the diff cannot drift from the change, and a file that does
-            // not exist yet needs no placeholder at the real path - an earlier version created
-            // the target and its parent directories before asking, so rejecting a new file
-            // still left them behind.
-            ProposedFile stagedCurrent = null;
-            var leftMoniker = filePath;
+        internal async Task<string> ValidateAsync(IReadOnlyList<PermissionRequest> changes, CancellationToken token)
+        {
             try
             {
-                var left = currentContents;
-                if (left == null)
-                {
-                    left = System.IO.File.Exists(filePath)
-                        ? System.IO.File.ReadAllText(filePath, System.Text.Encoding.UTF8)
-                        : string.Empty;
-                }
-                stagedCurrent = new ProposedFile(filePath, left);
-                leftMoniker = stagedCurrent.Path;
+                var conflict = await Task.Run(() => ReviewSnapshots.Validate(changes, token), token);
+                token.ThrowIfCancellationRequested();
+                return conflict ?? CheckBuffers(changes);
             }
+            catch (OperationCanceledException) { throw; }
             catch (Exception ex)
             {
-                return DiffOutcome.CouldNotPresent("cannot stage the current content: " + ex.Message);
+                _log("review: cannot verify target: " + ex.Message);
+                return "Cannot verify the disk and editor state. Review blocked.";
             }
+        }
 
+        public async Task<DiffOutcome> PresentAsync(IReadOnlyList<PermissionRequest> changes, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            var conflict = await ValidateAsync(changes, token);
+            if (conflict != null) return DiffOutcome.Reject(conflict);
+            var service = _serviceProvider.GetService(typeof(SVsDifferenceService)) as IVsDifferenceService;
+            if (service == null) return DiffOutcome.CouldNotPresent("IVsDifferenceService is unavailable");
+
+            // Only one comparison frame at a time, even for a large patch.
+            ProposedFile left = null, right = null;
+            IVsWindowFrame frame = null;
+            void CloseFrame()
+            {
+                try { frame?.CloseFrame((uint)__FRAMECLOSE.FRAMECLOSE_NoSave); }
+                catch (Exception ex) { _log("CloseFrame failed: " + ex.Message); }
+                frame = null;
+                left?.Dispose();
+                right?.Dispose();
+                left = right = null;
+            }
+            void Open(int index)
+            {
+                token.ThrowIfCancellationRequested();
+                CloseFrame();
+                var change = changes[index];
+                left = new ProposedFile(change.FilePath, change.CurrentContents);
+                right = new ProposedFile(change.FilePath, change.NewContents);
+                var caption = System.IO.Path.GetFileName(change.FilePath) + " — DeepSeek Harness proposed change";
+                frame = service.OpenComparisonWindow2(left.Path, right.Path, caption, change.FilePath,
+                    change.Operation == "create" ? "New file" : "Current (on disk)",
+                    change.Operation == "delete" ? "Delete file" : "Proposed (DeepSeek Harness)", null, null, 0);
+                if (frame == null) throw new InvalidOperationException("No comparison window.");
+                Microsoft.VisualStudio.ErrorHandler.ThrowOnFailure(frame.Show());
+            }
             try
             {
-                using (var proposed = new ProposedFile(filePath, newContents))
-                {
-                    var caption = System.IO.Path.GetFileName(filePath) + " — DeepSeek Harness proposed change";
-
-                    IVsWindowFrame frame;
-                    try
-                    {
-                        // Both panes use staged snapshots. Labels show
-                        // up on the two panes so the direction is never ambiguous.
-                        frame = differenceService.OpenComparisonWindow2(
-                            leftFileMoniker: leftMoniker,
-                            rightFileMoniker: proposed.Path,
-                            caption: caption,
-                            Tooltip: "Accept to continue DSH permission checks or Reject to block the change",
-                            leftLabel: "Current (on disk)",
-                            rightLabel: "Proposed (DeepSeek Harness)",
-                            inlineLabel: null,
-                            roles: null,
-                            grfDiffOptions: 0);
-                    }
-                    catch (Exception ex)
-                    {
-                        _log("OpenComparisonWindow2 failed: " + ex);
-                        return DiffOutcome.CouldNotPresent(ex.Message);
-                    }
-
-                    if (frame == null)
-                        return DiffOutcome.CouldNotPresent("diff window was not created");
-
-                    try
-                    {
-                        Microsoft.VisualStudio.ErrorHandler.ThrowOnFailure(frame.Show());
-                        var decision = await DecisionDialog.ShowAsync(filePath).ConfigureAwait(true);
-                        return decision;
-                    }
-                    finally
-                    {
-                        // Leave no stale diff tab behind, whatever the user chose.
-                        try { frame.CloseFrame((uint)__FRAMECLOSE.FRAMECLOSE_NoSave); }
-                        catch (Exception ex) { _log("CloseFrame failed: " + ex); }
-                    }
-                }
+                Open(0);
+                var decision = await DecisionDialog.ShowAsync(changes, Open, token);
+                if (decision.Verdict != DiffVerdict.Accept) return decision;
+                conflict = await ValidateAsync(changes, token);
+                return conflict == null ? decision : DiffOutcome.Reject(conflict);
             }
-            finally
-            {
-                if (stagedCurrent != null) stagedCurrent.Dispose();
-            }
+            finally { CloseFrame(); }
         }
     }
 }

@@ -10,6 +10,7 @@ using Microsoft.VisualStudio.CodeStore.Internal;
 using Microsoft.VisualStudio.Shell;
 using Microsoft.VisualStudio.Shell.Interop;
 using Microsoft.VisualStudio.TextManager.Interop;
+using Category = Microsoft.VisualStudio.CppSvc.Internal.VCCallHierarchySearchCategory;
 using Options = Microsoft.VisualStudio.CppSvc.Internal.VCCallHierarchySearchOptions;
 using Status = Microsoft.VisualStudio.CppSvc.Internal.VCCallHierarchyItemStatus;
 
@@ -20,7 +21,8 @@ namespace DeepSeekHarness.VS
     internal static class CppReferences
     {
         public static async Task<Results> FindAsync(IdItem id, SearchHit symbol, IEnumerable<SearchHit> declarations,
-            CancellationToken token)
+            CancellationToken token, Category category = Category.VCCallHierarchySearchCategory_References,
+            int limit = SearchReports.Limit)
         {
             ThreadHelper.ThrowIfNotOnUIThread();
             token.ThrowIfCancellationRequested();
@@ -41,17 +43,28 @@ namespace DeepSeekHarness.VS
                 var member = factory.CreateMemberItem(id);
                 if (member == null || !member.Valid)
                     throw new InvalidOperationException("No C++ symbol at this position. Check the index and location.");
-                stage = "search the C++ solution for confirmed references";
+                bool hierarchy = category != Category.VCCallHierarchySearchCategory_References;
+                stage = hierarchy ? "search the C++ call hierarchy" : "search the C++ solution for confirmed references";
                 token.ThrowIfCancellationRequested();
-                var results = new Results(symbol, declarations);
+                var results = new Results(symbol, declarations, hierarchy, limit);
+                if (hierarchy)
+                {
+                    member.GetData(out _, out _, out _, out _, out var supported, out _, out _);
+                    if ((supported & category) == 0)
+                    {
+                        results.Unsupported(category);
+                        return results;
+                    }
+                }
                 using (token.Register(() => results.Done.TrySetCanceled()))
                 {
-                    member.StartSearch(VCCallHierarchySearchCategory.VCCallHierarchySearchCategory_References,
+                    member.StartSearch(category,
                         VCCallHierarchySearchScope.VCCallHierarchySearchScope_EntireSolution,
                         Options.VCCallHierarchySearchOptions_SkipComments |
                         Options.VCCallHierarchySearchOptions_SkipStrings |
                         Options.VCCallHierarchySearchOptions_SkipPPIf0,
-                        VCCallHierarchySearchReason.VCCallHierarchySearchReason_FindReferences,
+                        hierarchy ? VCCallHierarchySearchReason.VCCallHierarchySearchReason_CallHierarchy
+                                  : VCCallHierarchySearchReason.VCCallHierarchySearchReason_FindReferences,
                         results, cancellation);
                     await results.Done.Task.ConfigureAwait(false);
                     GC.KeepAlive(member);
@@ -116,49 +129,66 @@ namespace DeepSeekHarness.VS
             private readonly HashSet<string> _warnings = new HashSet<string>();
             private int _unresolved, _ignored, _definitions;
             private bool _truncated;
+            private readonly bool _hierarchy;
+            private readonly int _limit;
 
             private readonly HashSet<(string, int, int)> _declarations = new HashSet<(string, int, int)>();
 
-            internal Results(SearchHit symbol, IEnumerable<SearchHit> declarations = null)
+            internal Results(SearchHit symbol, IEnumerable<SearchHit> declarations = null,
+                bool hierarchy = false, int limit = SearchReports.Limit)
             {
                 _symbol = symbol;
+                _hierarchy = hierarchy;
+                _limit = limit;
                 if (declarations != null)
                     foreach (var d in declarations) _declarations.Add((Key(d.file), d.line, d.column));
             }
 
             private static string Key(string file) => file.Replace('/', '\\').ToUpperInvariant();
 
-            internal bool Contains(string file, int line, int column, int length)
+            internal bool ConfirmsUsage(string file, int line, int column, int length)
             {
                 lock (_hits)
-                    return _hits.Exists(hit => Key(hit.file) == Key(file) && hit.line == line &&
-                        hit.column <= column && column - hit.column < length);
+                {
+                    var key = Key(file);
+                    if (_hits.Exists(hit => hit.line == line && hit.column <= column &&
+                        column - hit.column < length && Key(hit.file) == key)) return true;
+                    // A missing position beyond the collection cap cannot rule
+                    // out this candidate, even if a different overload matched.
+                    if (_truncated)
+                        throw new InvalidOperationException("A C++ candidate's reference list was truncated before " +
+                            "the usage could be verified. Use a declaration from find_symbols.");
+                    return false;
+                }
             }
 
             public void AddMemberItemResult(IVCCallHierarchyMemberItem item) => Collect(() =>
             {
-                item.GetData(out _, out _, out _, out _, out _, out _, out var rows);
-                return rows;
+                item.GetData(out var name, out var signature, out var owner, out _, out _, out _, out var rows);
+                return (Qualify(owner, signature, name), rows);
             });
 
             public void AddSymbolItemResult(IVCCallHierarchySymbolItem item) => Collect(() =>
             {
-                item.GetData(out _, out _, out _, out _, out _, out var rows);
-                return rows;
+                item.GetData(out var name, out var signature, out var owner, out _, out _, out var rows);
+                return (Qualify(owner, signature, name), rows);
             });
 
             public void AddScopeItemResult(IVCCallHierarchyScopeItem item) => Collect(() =>
             {
-                item.GetData(out _, out _, out _, out var rows);
-                return rows;
+                item.GetData(out var name, out _, out _, out var rows);
+                return (name, rows);
             });
 
-            private void Collect(Func<IVCCallHierarchyItemDetails[]> read)
+            private static string Qualify(string owner, string signature, string name) =>
+                (string.IsNullOrEmpty(owner) ? "" : owner + "::") + (string.IsNullOrEmpty(signature) ? name : signature);
+
+            private void Collect(Func<(string, IVCCallHierarchyItemDetails[])> read)
             {
                 if (Done.Task.IsCompleted) return;
                 try
                 {
-                    var rows = read();
+                    var (signature, rows) = read();
                     if (rows == null) return;
                     lock (_hits)
                     {
@@ -194,11 +224,12 @@ namespace DeepSeekHarness.VS
                             catch (COMException ex) { _warnings.Add("C++ project name unavailable: " + ex.Message); }
                             if (!_locations.Add((project, file.Replace('/', '\\').ToUpperInvariant(),
                                                  span.iStartLine, span.iStartIndex))) continue;
-                            if (_hits.Count >= SearchReports.Limit) { _truncated = true; return; }
+                            if (_hits.Count >= _limit) { _truncated = true; return; }
                             _hits.Add(new SearchHit
                             {
                                 project = project, file = file, language = "C++", line = span.iStartLine + 1,
-                                column = span.iStartIndex + 1, signature = _symbol.signature, kind = _symbol.kind
+                                column = span.iStartIndex + 1, signature = _hierarchy ? signature : _symbol.signature,
+                                kind = _hierarchy ? "Call" : _symbol.kind
                             });
                         }
                     }
@@ -212,7 +243,26 @@ namespace DeepSeekHarness.VS
                 new InvalidOperationException(string.IsNullOrEmpty(message) ? "C++ search failed." : message));
             public void SearchSucceeded() => Done.TrySetResult(true);
 
-            internal string Render(string solution, Action<string> log)
+            internal void Unsupported(Category category)
+            {
+                _warnings.Add(category == Category.VCCallHierarchySearchCategory_CallsTo
+                    ? "The native member does not support incoming calls."
+                    : "The native member does not support outgoing calls.");
+                Done.TrySetResult(true);
+            }
+
+            internal SearchHit[] Confirmed(ISet<string> warnings, ref bool truncated)
+            {
+                lock (_hits)
+                {
+                    warnings.UnionWith(_warnings);
+                    if (_unresolved != 0) warnings.Add("Unconfirmed native references were excluded.");
+                    truncated |= _truncated;
+                    return _hits.ToArray();
+                }
+            }
+
+            internal string Render(string solution, Action<string> log, SearchQuery query = null)
             {
                 lock (_hits)
                 {
@@ -220,7 +270,12 @@ namespace DeepSeekHarness.VS
                                 $"{_ignored} excluded, {_unresolved} unresolved.");
                     if (_unresolved > 0)
                         _warnings.Add($"C++ could not confirm {_unresolved} candidate(s). Results may be incomplete.");
-                    return SearchReports.Render(true, solution, _symbol, _hits, _warnings, _truncated);
+                    // The declaration index can refresh before native reference
+                    // search after an edit is discarded. VS may report success
+                    // with only a declaration and no unresolved candidates.
+                    if (_hits.Count == 0)
+                        _warnings.Add("No usages confirmed by Visual C++. The reference index can lag edits, including discarded changes. Verify indexing before treating this symbol as unused.");
+                    return SearchReports.Render(true, solution, _symbol, _hits, _warnings, _truncated, query);
                 }
             }
         }

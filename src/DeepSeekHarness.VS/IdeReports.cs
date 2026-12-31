@@ -26,6 +26,18 @@ namespace DeepSeekHarness.VS
         public string code;
         public string message;
         public string project;
+
+        internal Diagnostic Copy() => (Diagnostic)MemberwiseClone();
+    }
+
+    internal sealed class ErrorListReport
+    {
+        public string source => "Visual Studio Error List (current filters)";
+        public string solution;
+        public string file;
+        public List<Diagnostic> diagnostics;
+        public bool truncated;
+        public HashSet<string> warnings;
     }
 
     internal static class IdeReports
@@ -83,7 +95,7 @@ namespace DeepSeekHarness.VS
             }
         }
 
-        private static string ResolveFile(string path, string solution)
+        internal static string ResolveFile(string path, string solution)
         {
             path = path.Replace('/', '\\');
             if (Path.IsPathRooted(path))
@@ -98,6 +110,10 @@ namespace DeepSeekHarness.VS
 
         public static string Errors(string solution, IReadOnlyDictionary<string, string> arguments,
                                     IEnumerable<Diagnostic> entries)
+            => new JavaScriptSerializer().Serialize(ReadErrors(solution, arguments, entries));
+
+        internal static ErrorListReport ReadErrors(string solution, IReadOnlyDictionary<string, string> arguments,
+                                                   IEnumerable<Diagnostic> entries)
         {
             string filter = null;
             if (arguments != null && arguments.TryGetValue("file", out var file))
@@ -111,9 +127,13 @@ namespace DeepSeekHarness.VS
             var truncated = false;
             foreach (var row in entries)
             {
-                if (filter != null)
+                var noFile = string.IsNullOrWhiteSpace(row.file);
+                // A project-level diagnostic may legitimately have no file.
+                // A row with a position but no path cannot be scoped reliably.
+                if (noFile && (row.line != null || row.column != null))
+                    warnings.Add("Some Error List entries have a position without a file path.");
+                if (filter != null && !noFile)
                 {
-                    if (string.IsNullOrWhiteSpace(row.file)) continue;
                     try
                     {
                         if (!string.Equals(filter, ResolveFile(row.file, solution), StringComparison.OrdinalIgnoreCase))
@@ -126,16 +146,17 @@ namespace DeepSeekHarness.VS
                     }
                 }
 
-                if (diagnostics.Count == MaxDiagnostics) { truncated = true; break; }
                 if (row.severity == null || row.message == null)
                     warnings.Add("Some providers omitted severity or message.");
+                if (filter != null && noFile) continue;
+                if (diagnostics.Count == MaxDiagnostics) { truncated = true; break; }
                 diagnostics.Add(row);
             }
-            return new JavaScriptSerializer().Serialize(new
+            return new ErrorListReport
             {
-                source = "Visual Studio Error List (current filters)", solution, file = filter,
-                diagnostics, truncated, warnings
-            });
+                solution = solution, file = filter, diagnostics = diagnostics,
+                truncated = truncated, warnings = warnings
+            };
         }
     }
 }

@@ -7,6 +7,12 @@ using System.Web.Script.Serialization;
 
 namespace DeepSeekHarness.VS
 {
+    internal enum SourceOperation
+    {
+        Declarations, References, Outline, Open, Navigate,
+        SymbolInfo, Implementations, CallHierarchy, CodeActions, Preview
+    }
+
     internal sealed class SearchQuery
     {
         public string Name { get; private set; }
@@ -15,6 +21,14 @@ namespace DeepSeekHarness.VS
         public string Project { get; private set; }
         public int Line { get; private set; }
         public int Column { get; private set; }
+        internal SearchPages Pages { get; private set; }
+        internal string Cursor { get; private set; }
+        internal int PageSize { get; private set; } = SearchReports.Limit;
+        internal int CollectionLimit => Pages == null ? SearchReports.Limit : SearchPages.MaxRows;
+
+        internal bool SameSearch(SearchQuery other) =>
+            Name == other.Name && Project == other.Project && File == other.File &&
+            Line == other.Line && Column == other.Column && Cpp == other.Cpp && PageSize == other.PageSize;
 
         private SearchQuery() { }
 
@@ -22,7 +36,7 @@ namespace DeepSeekHarness.VS
         private static readonly string[] ReferenceFields = { "file", "line", "column" };
         private static readonly string[] DocumentFields = { "file" };
 
-        public static string Schema(bool references, bool fileOnly = false)
+        public static string Schema(bool references, bool fileOnly = false, bool paged = false)
         {
             var project = new
             {
@@ -52,6 +66,13 @@ namespace DeepSeekHarness.VS
                     @default = "managed", description = "Search C# and VB (managed) or the Visual C++ index (cpp)." };
             }
             properties["project"] = project;
+            if (paged)
+            {
+                properties["pageSize"] = new { type = "integer", minimum = 1, maximum = SearchReports.Limit,
+                    @default = SearchReports.Limit, description = "Maximum hits per page. Keep the same value on subsequent calls." };
+                properties["cursor"] = new { type = "string", pattern = "^[0-9a-f]{32}$",
+                    description = "Pass nextCursor with the same arguments to read the next page of the original snapshot. Omit to restart after edits." };
+            }
             return new JavaScriptSerializer().Serialize(new
             {
                 type = "object", properties, required = fileOnly ? DocumentFields : references ? ReferenceFields : SymbolFields,
@@ -59,12 +80,14 @@ namespace DeepSeekHarness.VS
             });
         }
 
-        public static SearchQuery Parse(bool references, IReadOnlyDictionary<string, string> args, bool fileOnly = false)
+        public static SearchQuery Parse(bool references, IReadOnlyDictionary<string, string> args,
+            bool fileOnly = false, SearchPages pages = null)
         {
             var required = fileOnly ? DocumentFields : references ? ReferenceFields : SymbolFields;
             if (args == null) throw new ArgumentException("Required arguments are " + string.Join(", ", required) + ".");
             foreach (var key in args.Keys)
-                if (key != "project" && (references || key != "language") && !required.Contains(key))
+                if (key != "project" && (references || key != "language") && !required.Contains(key) &&
+                    (pages == null || (key != "cursor" && key != "pageSize")))
                     throw new ArgumentException("Unexpected search argument '" + key + "'.");
 
             string Text(string key)
@@ -80,7 +103,19 @@ namespace DeepSeekHarness.VS
                 return value;
             }
 
-            var query = new SearchQuery();
+            var query = new SearchQuery { Pages = pages };
+            if (args.ContainsKey("pageSize"))
+            {
+                var size = Position("pageSize");
+                if (size > SearchReports.Limit) throw new ArgumentException("pageSize must be between 1 and 200.");
+                query.PageSize = size;
+            }
+            if (args.ContainsKey("cursor"))
+            {
+                query.Cursor = Text("cursor");
+                if (!Guid.TryParseExact(query.Cursor, "N", out _))
+                    throw new ArgumentException("Supply the cursor from nextCursor or omit it for a fresh search.");
+            }
             if (args.ContainsKey("project")) query.Project = Text("project");
             if (references)
             {
@@ -158,6 +193,105 @@ namespace DeepSeekHarness.VS
         public string signature;
         public int line;
         public int column;
+        internal long TextLength => (long)(project?.Length ?? 0) + (language?.Length ?? 0) +
+            (file?.Length ?? 0) + (kind?.Length ?? 0) + (signature?.Length ?? 0);
+        internal SearchHit Copy() => (SearchHit)MemberwiseClone();
+    }
+
+    // Owned by one solution bridge. Keep plain values, never a Roslyn
+    // Solution or C++ COM object. A cursor can be retried after a lost reply.
+    internal sealed class SearchPages
+    {
+        internal const int MaxRows = 4096;
+        internal const int Capacity = 8;
+        private const int MaxText = 1024 * 1024;
+        private readonly Func<DateTime> _now;
+        private readonly Queue<Snapshot> _history = new Queue<Snapshot>();
+
+        internal SearchPages(Func<DateTime> now = null) { _now = now ?? (() => DateTime.UtcNow); }
+
+        private sealed class Snapshot
+        {
+            internal SearchQuery Query;
+            internal string Solution;
+            internal DateTime Captured;
+            internal SearchHit Symbol;
+            internal SearchHit[] Rows;
+            internal string[] Notes, Cursors;
+            internal bool Incomplete;
+
+            internal string Render(int page)
+            {
+                int offset = page * Query.PageSize;
+                string next = page < Cursors.Length ? Cursors[page] : null;
+                var data = new Dictionary<string, object>
+                {
+                    ["solution"] = Solution, ["warnings"] = Notes,
+                    ["truncated"] = Incomplete || next != null, ["incomplete"] = Incomplete,
+                    ["capturedAtUtc"] = Captured.ToString("O", CultureInfo.InvariantCulture),
+                    ["snapshotCount"] = Rows.Length, ["offset"] = offset, ["nextCursor"] = next
+                };
+                if (Symbol != null) data["symbol"] = Symbol;
+                data[Symbol == null ? "symbols" : "references"] = Rows.Skip(offset).Take(Query.PageSize);
+                return new JavaScriptSerializer().Serialize(data);
+            }
+        }
+
+        internal string First(SearchQuery query, string solution, SearchHit symbol, SearchHit[] rows,
+            string[] notes, bool incomplete)
+        {
+            // Bound retained text as well as count. A single huge signature
+            // repeated in thousands of references can otherwise dominate memory.
+            long remaining = MaxText - (symbol?.TextLength ?? 0) - notes.Sum(s => (long)s.Length);
+            int count = 0;
+            while (count < rows.Length && (remaining -= rows[count].TextLength) >= 0) count++;
+            if (count == 0 && rows.Length != 0)
+                throw new InvalidOperationException("The first search hit exceeds the snapshot text limit.");
+            if (count < rows.Length) incomplete = true;
+            if (incomplete) notes = notes.Concat(new[] {
+                "Partial search snapshot. A collection limit was reached. Narrow the search or verify in Visual Studio."
+            }).ToArray();
+            var snapshot = new Snapshot
+            {
+                Query = query, Solution = solution, Symbol = symbol?.Copy(),
+                Rows = rows.Take(count).Select(hit => hit.Copy()).ToArray(),
+                Notes = notes, Incomplete = incomplete,
+                Cursors = Enumerable.Range(0, count == 0 ? 0 : (count - 1) / query.PageSize)
+                    .Select(_ => Guid.NewGuid().ToString("N")).ToArray()
+            };
+            lock (_history)
+            {
+                snapshot.Captured = _now();
+                if (snapshot.Cursors.Length != 0)
+                {
+                    if (_history.Count == Capacity) _history.Dequeue();
+                    _history.Enqueue(snapshot);
+                }
+            }
+            return snapshot.Render(0);
+        }
+
+        internal string Next(SearchQuery query)
+        {
+            Snapshot found = null;
+            int index = -1;
+            lock (_history)
+            {
+                var cutoff = _now().AddMinutes(-2);
+                while (_history.Count != 0 && _history.Peek().Captured <= cutoff) _history.Dequeue();
+                foreach (var snapshot in _history)
+                {
+                    index = Array.IndexOf(snapshot.Cursors, query.Cursor);
+                    if (index < 0) continue;
+                    if (!snapshot.Query.SameSearch(query))
+                        throw new ArgumentException("The cursor requires the original search arguments and pageSize.");
+                    found = snapshot;
+                    break;
+                }
+            }
+            if (found == null) throw new ArgumentException("Unknown or expired search cursor. Repeat without cursor.");
+            return found.Render(index + 1);
+        }
     }
 
     internal static class SearchReports
@@ -165,8 +299,10 @@ namespace DeepSeekHarness.VS
         internal const int Limit = 200;
 
         public static string Render(bool references, string solutionFile, SearchHit symbol,
-                                    IEnumerable<SearchHit> hits, IEnumerable<string> warnings, bool truncated)
+                                    IEnumerable<SearchHit> hits, IEnumerable<string> warnings, bool truncated,
+                                    SearchQuery query = null)
         {
+            int limit = query?.CollectionLimit ?? Limit;
             // Keep overloads and linked documents distinct. For duplicate Windows path
             // spellings choose the same representative regardless of discovery order.
             var rows = hits.GroupBy(hit => new
@@ -180,17 +316,19 @@ namespace DeepSeekHarness.VS
                 .ThenBy(group => group.Key.kind, StringComparer.Ordinal)
                 .ThenBy(group => group.Key.signature, StringComparer.Ordinal)
                 .ThenBy(group => group.Key.language, StringComparer.Ordinal)
-                .Take(Limit + 1)
+                .Take(limit + 1)
                 .Select(group => group.OrderBy(hit => hit.file, StringComparer.Ordinal).First())
                 .ToList();
-            if (rows.Count > Limit)
+            if (rows.Count > limit)
             {
-                rows.RemoveAt(Limit);
+                rows.RemoveAt(limit);
                 truncated = true;
             }
 
             var notes = (warnings ?? Enumerable.Empty<string>()).Where(note => !string.IsNullOrWhiteSpace(note))
                 .Distinct(StringComparer.Ordinal).OrderBy(note => note, StringComparer.Ordinal).ToArray();
+            if (query?.Pages != null)
+                return query.Pages.First(query, solutionFile, references ? symbol : null, rows.ToArray(), notes, truncated);
             var serializer = new JavaScriptSerializer();
             if (references)
                 return serializer.Serialize(new { solution = solutionFile, symbol, references = rows, warnings = notes, truncated });

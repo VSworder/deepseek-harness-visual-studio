@@ -1,5 +1,5 @@
 # Inspect the finished archive without extracting or loading its assemblies.
-# .\tests\check-vsix.ps1 -Path .\artifacts\DeepSeekHarness.VisualStudio.vsix -Version 0.3.0
+# .\tests\check-vsix.ps1 -Path .\artifacts\DeepSeekHarness.VisualStudio.vsix -Version 0.6.0
 [CmdletBinding()]
 param([Parameter(Mandatory = $true)][string]$Path, [string]$Version)
 

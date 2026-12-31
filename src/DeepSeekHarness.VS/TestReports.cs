@@ -14,16 +14,61 @@ namespace DeepSeekHarness.VS
     internal sealed class TestReports
     {
         internal const int FailureLimit = 20;
+        internal const int CaseLimit = 200;
         private const int FileLimit = 128, MaxBytes = 16 * 1024 * 1024;
         private static readonly string[] RunErrors = { "error", "timeout", "aborted", "passedButRunAborted",
                                                        "notRunnable", "disconnected", "inProgress", "pending" };
+        public readonly string runner = "dotnet";
+        public TestSelection selection = new TestSelection();
         public string solution, output = "";
         public int? exitCode;
         public int reports;
         public long total, passed, failed, skipped, other;
         public bool truncated, outputTruncated;
-        public readonly List<object> failures = new List<object>();
+        public readonly List<Failure> failures = new List<Failure>();
         public readonly List<string> warnings = new List<string>();
+
+        // The temporary TRX directory is removed when the run ends. Retain a
+        // bounded index but don't duplicate it in every get_job response.
+        internal readonly List<Case> cases = new List<Case>();
+        internal bool casesTruncated;
+        private bool _unexpectedMethod;
+
+        internal class Case
+        {
+            public string name, className, methodName, assembly, outcome;
+            public string fullyQualifiedName => QualifiedName(className, methodName);
+            internal bool assemblyClipped;
+        }
+
+        private static string QualifiedName(string type, string method)
+        {
+            if (type == null || method == null || type.Length + method.Length >= 512 || method.Contains(".")) return null;
+            string name = type + "." + method;
+            return TestSelection.IsPlainMethod(name) ? name : null;
+        }
+
+        // Metadata in list_tests must stay separate from potentially sensitive
+        // assertion text and stack traces, even when the same test failed.
+        internal sealed class Failure : Case
+        {
+            public string message, stackTrace;
+
+            public Failure(Case item)
+            {
+                name = item.name;
+                className = item.className;
+                methodName = item.methodName;
+                assembly = item.assembly;
+                assemblyClipped = item.assemblyClipped;
+                outcome = item.outcome;
+            }
+        }
+
+        internal Case[] Select(bool failuresOnly, string name) =>
+            (failuresOnly ? (IEnumerable<Case>)failures : cases).Where(item =>
+                name == null || item.name?.IndexOf(name, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                (item.className + "." + item.methodName).IndexOf(name, StringComparison.OrdinalIgnoreCase) >= 0).ToArray();
 
         internal bool Succeeded => exitCode == 0 && passed > 0 && failed == 0 && other == 0 &&
                                    failures.Count == 0 && warnings.Count == 0;
@@ -65,6 +110,9 @@ namespace DeepSeekHarness.VS
             }
             if (reports == 0) Warn("No usable TRX reports. Check the command output, SDK and test adapter.");
             else if (passed + failed + other == 0) Warn("No tests executed.");
+            if (_unexpectedMethod) Warn("TRX includes unrequested or unidentifiable methods or assemblies. Check filter support and scope.");
+            if (selection.methods.Any(m => !m.executed))
+                Warn("Some requested methods did not execute. Check selection.methods and the test adapter.");
         }
 
         private void Add(XElement run, CancellationToken token)
@@ -104,27 +152,52 @@ namespace DeepSeekHarness.VS
             // run by multiple projects or target frameworks in the same solution.
             var methods = new Dictionary<string, XElement>();
             foreach (var definition in run.Element(ns + "TestDefinitions")?.Elements(ns + "UnitTest") ?? Enumerable.Empty<XElement>())
-                if (definition.Attribute("id") != null)
-                    methods[(string)definition.Attribute("id")] = definition.Element(ns + "TestMethod");
+            {
+                var id = (string)definition.Attribute("id");
+                if (!string.IsNullOrWhiteSpace(id))
+                    methods[id] = methods.ContainsKey(id) ? null : definition.Element(ns + "TestMethod");
+            }
+            int rows = 0, passedRows = 0, failedRows = 0;
             foreach (var row in results.Descendants(ns + "UnitTestResult"))
             {
                 token.ThrowIfCancellationRequested();
                 var outcome = (string)row.Attribute("outcome");
-                if (outcome == "Passed" || outcome == "NotExecuted" ||
-                    row.Element(ns + "InnerResults")?.Elements(ns + "UnitTestResult").Any() == true) continue;
-                if (failures.Count == FailureLimit) { truncated = true; break; }
+                if (row.Element(ns + "InnerResults")?.Elements(ns + "UnitTestResult").Any() == true) continue;
+                rows++;
+                if (outcome == "Passed") passedRows++;
+                if (outcome == "Failed") failedRows++;
+                bool failedCase = outcome != "Passed" && outcome != "NotExecuted";
+                if (cases.Count == CaseLimit) casesTruncated = true;
+                if (failedCase && failures.Count == FailureLimit) truncated = true;
+                bool retain = cases.Count < CaseLimit || (failedCase && failures.Count < FailureLimit);
+                if (!retain && selection.methods.Length == 0) continue;
                 methods.TryGetValue((string)row.Attribute("testId") ?? "", out var method);
-                var error = row.Element(ns + "Output")?.Element(ns + "ErrorInfo");
-                failures.Add(new
+                string className = (string)method?.Attribute("className"), methodName = (string)method?.Attribute("name"),
+                       codeBase = (string)method?.Attribute("codeBase");
+                // Verify the full set even after the list_tests retention limit.
+                if (selection.methods.Length > 0 && !selection.Observe(QualifiedName(className, methodName), codeBase, outcome))
+                    _unexpectedMethod = true;
+                if (!retain) continue;
+                var item = new Case
                 {
                     name = Clip((string)row.Attribute("testName"), 512),
-                    className = Clip((string)method?.Attribute("className"), 512),
-                    assembly = Clip((string)method?.Attribute("codeBase"), 512),
-                    outcome = Clip(outcome, 64),
+                    className = Clip(className, 512),
+                    methodName = Clip(methodName, 512),
+                    assembly = Clip(codeBase, 512),
+                    assemblyClipped = codeBase?.Length > 512,
+                    outcome = Clip(outcome, 64)
+                };
+                if (cases.Count < CaseLimit) cases.Add(item);
+                if (!failedCase || failures.Count == FailureLimit) continue;
+                var error = row.Element(ns + "Output")?.Element(ns + "ErrorInfo");
+                failures.Add(new Failure(item)
+                {
                     message = Clip((string)error?.Element(ns + "Message"), 1536),
                     stackTrace = Clip((string)error?.Element(ns + "StackTrace"), 3072)
                 });
             }
+            if (rows != count || passedRows != pass || failedRows != fail)
+                Warn("TRX result rows do not match counters. The reported test set may be incomplete.");
         }
 
         private void Warn(string text)

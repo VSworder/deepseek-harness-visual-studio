@@ -111,11 +111,52 @@ internal static class LauncherTests
               values["DSH_VS_PATCH"] == patch, label + " arguments and bridge environment");
     }
 
+    private static void CheckGateIsolation(string root)
+    {
+        var hooks = Path.Combine(root, "vs-bridge");
+        var gate = BridgeInstaller.GateDirectory(hooks);
+        var old = Path.Combine(root, "dsh-plugin");
+        Directory.CreateDirectory(old);
+        try
+        {
+            var source = "export const name = 'gate';";
+            BridgeInstaller.InstallGate(gate, source, null);
+            // Simulate opening a previous VSIX after the current one.
+            File.WriteAllText(Path.Combine(old, "index.js"), "legacy");
+            File.WriteAllText(Path.Combine(hooks, "dsh-patch.yml"), "legacy mount");
+            BridgeInstaller.VerifyGate(gate, source, null);
+            Check(BridgeInstaller.NewLauncherPath() != BridgeInstaller.NewLauncherPath(),
+                "each solution gets a unique terminal launcher");
+            Check(File.ReadAllText(Path.Combine(gate, "dsh-patch.yml")).Contains(
+                DshLocator.ToFileUrl(Path.Combine(gate, "index.js")).Replace("'", "''")), "pinned mount survives legacy overwrite");
+            foreach (var filename in new[] { "index.js", "package.json", "dsh-patch.yml" })
+            {
+                File.WriteAllText(Path.Combine(gate, filename), "wrong version");
+                bool rejected = false;
+                try { BridgeInstaller.VerifyGate(gate, source, null); }
+                catch (InvalidOperationException) { rejected = true; }
+                Check(rejected, "reject replaced " + filename);
+                BridgeInstaller.InstallGate(gate, source, null);
+            }
+        }
+        finally
+        {
+            foreach (var filename in new[] { "index.js", "package.json", "dsh-patch.yml" })
+                File.Delete(Path.Combine(gate, filename));
+            File.Delete(Path.Combine(old, "index.js"));
+            File.Delete(Path.Combine(hooks, "dsh-patch.yml"));
+            Directory.Delete(gate);
+            Directory.Delete(Path.GetDirectoryName(gate));
+            Directory.Delete(hooks);
+            Directory.Delete(old);
+        }
+    }
+
     private static int Main()
     {
         string root = Path.GetFullPath("artifacts");
         string dir = Path.Combine(root, "launcher-" + Guid.NewGuid().ToString("N"));
-        string cwd = Path.Combine(dir, "Move & Jump (\u4e2d\u6587) %expand% !expand!");
+        string cwd = Path.Combine(dir, "Dev's Move & Jump (\u4e2d\u6587) %expand% !expand!");
         string dsh = Path.Combine(cwd, "dsh.cmd");
         string tui = Path.Combine(cwd, "dsh-tui.cmd");
         string patch = Path.Combine(cwd, "a patch.yml");
@@ -143,6 +184,7 @@ internal static class LauncherTests
             RejectBridge(65536, Token);
             RejectBridge(Port, null);
             RejectBridge(Port, " ");
+            CheckGateIsolation(cwd);
             Console.WriteLine(_passed + " launcher checks passed.");
             return 0;
         }

@@ -23,9 +23,10 @@ const file = join(root, 'Example.cs');
 let id = 0;
 async function read(name) {
   const request = { jsonrpc: '2.0', id: ++id, method: 'tools/call', params: { name, arguments: {} } };
-  const response = await fetch('http://127.0.0.1:' + lock.port + '/mcp', {
+  const response = await fetch('http://127.0.0.1:' + lock.port + '/mcp/v2', {
     method: 'POST', redirect: 'error', signal: AbortSignal.timeout(30000),
-    headers: { 'Content-Type': 'application/json', 'x-dsh-vs-authorization': lock.authToken },
+    headers: { 'Content-Type': 'application/json', 'x-dsh-vs-authorization': lock.authToken,
+        'x-dsh-vs-cwd': encodeURIComponent(lock.workspaceFolders[0]) },
     body: JSON.stringify(request)
   });
   assert.equal(response.status, 200, name);
